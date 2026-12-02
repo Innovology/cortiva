@@ -1573,6 +1573,16 @@ def cmd_measure(args: argparse.Namespace) -> None:
                 better=args.better,
                 token_file=args.token_file,
             )
+        elif args.measure_command == "looked":
+            resp = client.send_sync(
+                "measure.looked",
+                token=token,
+                name=args.name,
+                seen=args.seen,
+                belong=args.belong,
+                found=args.found,
+                scrub_by=args.scrub_by,
+            )
         else:
             resp = client.send_sync("measure.list", token=token)
         if not resp.get("ok"):
@@ -2220,6 +2230,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     measure_sub = measure_top.add_subparsers(dest="measure_command")
     measure_sub.add_parser("list", help="Every declared number as last read")
+    measure_looked = measure_sub.add_parser(
+        "looked", help="Say what you saw when you opened what a number counts"
+    )
+    measure_looked.add_argument("--name", required=True)
+    measure_looked.add_argument("--seen", type=int, required=True, help="How many you looked at")
+    measure_looked.add_argument("--belong", type=int, required=True, help="How many belong")
+    measure_looked.add_argument("--found", default="", help="What the rest are")
+    measure_looked.add_argument("--scrub-by", default="", help="Who should clean it")
     measure_decl = measure_sub.add_parser("declare", help="Declare a number, or change yours")
     measure_decl.add_argument("--name", required=True)
     measure_decl.add_argument("--what", default="")
@@ -2473,7 +2491,7 @@ def main() -> None:
     elif args.command == "image":
         cmd_image(args)
     elif args.command == "measure":
-        if args.measure_command in ("declare", "list"):
+        if args.measure_command in ("declare", "list", "looked"):
             cmd_measure(args)
         else:
             parser.parse_args(["measure", "--help"])

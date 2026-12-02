@@ -5250,7 +5250,14 @@ class Fabric:
         from cortiva.core import routes as _rt
 
         if (task.description or "").startswith(
-            (_rt.MARK, _rt.BOLD_MARK, _rt.LOOK_MARK, _rt.SEE_MARK)
+            (
+                _rt.MARK,
+                _rt.BOLD_MARK,
+                _rt.LOOK_MARK,
+                _rt.SEE_MARK,
+                "Look behind the number",
+                "Clean what is counted",
+            )
         ):
             return False
         author = ""
@@ -9576,8 +9583,6 @@ class Fabric:
         if not (self.agents_dir / _me.MEASURES_FILE).exists():
             return
         self._measure_probed_at = now
-        since = getattr(self, "_measure_read_wall", 0.0) or time.time() - _me.PROBE_INTERVAL_S
-        self._measure_read_wall = time.time()
 
         async def _run() -> None:
             try:
@@ -9586,22 +9591,8 @@ class Fabric:
                 logger.debug("measure probe failed", exc_info=True)
                 return
             owners = {str(m["id"]): str(m.get("owner")) for m in _me.load(self.agents_dir)}
-            ran: set[str] = set()
-            if moved:
-                # The team's own stations that ran since the last reading.
-                for a in self.agents.values():
-                    for r in _factory.runs(a.directory, since=since - 60.0):
-                        if r.ok and not r.used_by:
-                            ran.add(r.station)
             for mid, before, value in moved:
                 logger.info("Numbers: '%s' moved from %s to %s", mid, before, value)
-                if ran and before is not None:
-                    _me.mark_own(self.agents_dir, mid, value - before, sorted(ran))
-                    logger.info(
-                        "Numbers: '%s' moved while the team's own station %s ran",
-                        mid,
-                        ", ".join(sorted(ran)),
-                    )
                 self._emit(
                     "measure.moved",
                     measure_id=mid,
@@ -9610,10 +9601,141 @@ class Fabric:
                     value=value,
                 )
 
+            try:
+                self._ask_to_look_behind()
+            except Exception:
+                logger.debug("could not ask for a look behind a number", exc_info=True)
+
         try:
             self._measure_probe_task = asyncio.get_running_loop().create_task(_run())
         except RuntimeError:
             logger.debug("no running loop for the measure probe", exc_info=True)
+
+    def _look_behind_by(self, measure: dict[str, Any]) -> Agent | None:
+        """Who opens what a number counts: someone who works beside its
+        owner and is not its owner, where there is one. Whoever is held to
+        a number is the last to doubt it."""
+        import zlib
+
+        from cortiva.core import missions as _ms
+
+        owner = str(measure.get("owner") or "").lower()
+        missions = _ms.load(self.agents_dir)
+        beside: set[str] = set()
+        for m in _ms.for_agent(missions, owner):
+            team = {str(t).lower() for t in m.get("team") or []}
+            beside |= team or {a for a in self.agents}
+        others = sorted(a for a in beside if a != owner and a in self.agents)
+        if not others:
+            return self.agents.get(owner)
+        return self.agents[others[zlib.crc32(str(measure["id"]).encode()) % len(others)]]
+
+    def _ask_to_look_behind(self) -> None:
+        """Give someone the work of opening what a number counts, one number
+        at a time across the company. See measures.due_looks."""
+        import uuid
+
+        from cortiva.core import measures as _me
+
+        marks = (_me.LOOK_MARK, _me.SCRUB_MARK)
+        for a in self.agents.values():
+            for t in a.task_queue.tasks if a.task_queue else []:
+                if (t.description or "").startswith(marks) and t.status in (
+                    "pending",
+                    "in_progress",
+                ):
+                    return  # One at a time: a look is careful work.
+        state = _me.load_state(self.agents_dir)
+        asked: dict[str, float] = getattr(self, "_look_asked", None) or {}
+        self._look_asked = asked
+        for m in _me.due_looks(_me.load(self.agents_dir), state):
+            mid = str(m["id"])
+            if time.time() - asked.get(mid, 0.0) < 86400.0:
+                continue
+            agent = self._look_behind_by(m)
+            if agent is None:
+                continue
+            asked[mid] = time.time()
+            if agent.task_queue is None:
+                agent.task_queue = TaskQueue(tasks=[])
+            queue = agent.task_queue.tasks
+            top = max((t.priority for t in queue), default=1)
+            text = _me.look_text(m, float(state[mid]["value"]))
+            queue.insert(0, Task(id=uuid.uuid4().hex[:12], description=text, priority=top))
+            logger.info("Numbers: %s is to look behind '%s' (%s)", agent.id, mid, m.get("owner"))
+            return
+
+    async def _ipc_measure_looked(
+        self,
+        token: str = "",
+        name: str = "",
+        seen: int = 0,
+        belong: int = 0,
+        found: str = "",
+        scrub_by: str = "",
+        **_: Any,
+    ) -> dict[str, Any]:
+        """A work session says what it saw when it opened what a number
+        counts. What does not belong becomes someone's work to clean."""
+        import uuid
+
+        who = self._chat_whoami(token)
+        if who is None:
+            return {"ok": False, "error": "this session has no valid token"}
+        from cortiva.core import measures as _me
+
+        rows = _me.load(self.agents_dir)
+        want = _me._slug(name)
+        m = next((r for r in rows if want in (r["id"], _me._slug(str(r.get("name") or "")))), None)
+        if m is None:
+            return {"ok": False, "error": f"no number called '{name}'"}
+        mid = str(m["id"])
+        ok, said = _me.record_look(
+            self.agents_dir, mid, who[0], seen=int(seen), belong=int(belong), found=found
+        )
+        if not ok:
+            return {"ok": False, "error": said}
+        look = _me.look_of(_me.load_state(self.agents_dir), mid)
+        logger.info(
+            "Numbers: %s looked behind '%s': %s of %s belonged (%s)",
+            who[0],
+            mid,
+            belong,
+            seen,
+            str(look.get("found") or "")[:160],
+        )
+        if int(seen) == 0:
+            return {
+                "ok": True,
+                "text": f"recorded: '{mid}' cannot be looked behind yet, and is shown to "
+                "everyone as not known to be right.",
+            }
+        if int(belong) == int(seen):
+            return {"ok": True, "text": f"recorded: all {seen} looked at belong in '{mid}'."}
+        cleaner = self.agents.get(str(scrub_by or "").lower()) or self.agents.get(
+            str(m.get("owner") or "").lower()
+        )
+        if cleaner is None:
+            return {"ok": True, "text": "recorded; there is nobody to give the cleaning to."}
+        if cleaner.task_queue is None:
+            cleaner.task_queue = TaskQueue(tasks=[])
+        queue = cleaner.task_queue.tasks
+        if not any(
+            (t.description or "").startswith(f"{_me.SCRUB_MARK}: '{m.get('name')}'")
+            and t.status in ("pending", "in_progress")
+            for t in queue
+        ):
+            top = max((t.priority for t in queue), default=1)
+            queue.insert(
+                0,
+                Task(id=uuid.uuid4().hex[:12], description=_me.scrub_text(m, look), priority=top),
+            )
+            logger.info("Numbers: %s is to clean what '%s' counts", cleaner.id, mid)
+        return {
+            "ok": True,
+            "text": f"recorded: {belong} of {seen} belong in '{mid}'. Everyone now sees that "
+            f"beside the number, and {cleaner.id} has the cleaning of it as work.",
+        }
 
     def _mission_context(self, agent: Agent) -> str:
         """The end state of each mission this agent is on, as the fabric
@@ -13946,6 +14068,7 @@ class Fabric:
         server.register("memory.identity", self._ipc_memory_identity)
         server.register("measure.declare", self._ipc_measure_declare)
         server.register("measure.list", self._ipc_measure_list)
+        server.register("measure.looked", self._ipc_measure_looked)
         server.register("mission.prove", self._ipc_mission_prove)
         server.register("mission.witness", self._ipc_mission_witness)
         server.register("mission.list", self._ipc_mission_list)

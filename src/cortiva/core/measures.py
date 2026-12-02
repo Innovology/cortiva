@@ -253,23 +253,134 @@ def _fmt(value: float) -> str:
     return f"{value:,.0f}" if float(value).is_integer() else f"{value:,.2f}"
 
 
-def mark_own(agents_dir: Path, measure_id: str, amount: float, stations: list[str]) -> None:
-    """Record that a number moved while the team's own stations ran.
+LOOK_MARK = "Look behind the number"
+SCRUB_MARK = "Clean what is counted"
+# A look goes stale: what a number counts changes under it.
+LOOK_EVERY_DAYS = 7.0
 
-    A number says how the world stands only when the world moved it. On
-    Mini-2 a station submitted the site's form twelve times in four days and
-    'leads captured' rose with each run; the team's page called the total
-    real leads and a member set out to send them to the founder as
-    prospects. The count is kept beside the number, so no one reads the
-    team's own hand as somebody arriving."""
+
+def look_of(state: dict[str, Any], measure_id: str) -> dict[str, Any]:
+    """The last time somebody looked at what a number counts; empty if never."""
+    entry = state.get(measure_id)
+    look = entry.get("looked") if isinstance(entry, dict) else None
+    return look if isinstance(look, dict) else {}
+
+
+def due_looks(
+    measures: list[dict[str, Any]], state: dict[str, Any], now: datetime | None = None
+) -> list[dict[str, Any]]:
+    """Numbers that read something and that nobody has looked behind
+    lately, the one that moved last first.
+
+    A total is somebody's count of things. On Mini-2 the site said 24 leads
+    in a week; the founder opened the list and found six from outside, five
+    of them spam. For ten days the team planned from the total, chose who to
+    write to from it and reported it upward, and no one opened the list."""
+    now = now or datetime.now(UTC)
+    out: list[dict[str, Any]] = []
+    for _depth, m in tree(measures):
+        entry = state.get(str(m["id"]))
+        if not isinstance(entry, dict) or not entry.get("value"):
+            continue
+        look = look_of(state, str(m["id"]))
+        age = _hours_between(str(look.get("at") or ""), now) if look else None
+        if age is None or age >= LOOK_EVERY_DAYS * 24:
+            out.append(m)
+    # The number that moved last is the one being leaned on now.
+    out.sort(key=lambda m: str(state[str(m["id"])].get("moved_at") or ""), reverse=True)
+    return out
+
+
+def look_text(m: dict[str, Any], value: float) -> str:
+    """What is asked of the one who looks behind a number."""
+    mid = str(m["id"])
+    return (
+        f"{LOOK_MARK}: '{m.get('name')}' reads {_fmt(value)}"
+        + (f" ({m.get('what')})" if m.get("what") else "")
+        + ". The team plans from this number. Before anyone plans from it again, open what "
+        "it counts: the rows, entries or items themselves, where they are kept, not the "
+        "total and not a summary of it. Look at every one if there are under thirty, "
+        "otherwise at thirty spread across them. For each ask: who or what is this, how "
+        "did it get here, and does it belong in this number? Something the team put there "
+        "itself, a test, a repeat, or junk does not belong. Do not change anything while "
+        "you look.\n"
+        "Then say what you saw, as counts: "
+        f"`cortiva measure looked --name {mid} --seen <how many you looked at> --belong "
+        '<how many belong> --found "<what the ones that do not belong are, in a line>" '
+        "[--scrub-by <the member who should clean it>]`.\n"
+        "If you cannot open what it counts, record `--seen 0` and say in `--found` what "
+        "stands in the way. A number nobody can look behind is not known to be right."
+    )
+
+
+def scrub_text(m: dict[str, Any], look: dict[str, Any]) -> str:
+    """What is asked of the one who cleans what a number counts."""
+    mid = str(m["id"])
+    return (
+        f"{SCRUB_MARK}: '{m.get('name')}'. {look.get('by')} looked at "
+        f"{_fmt(float(look.get('seen') or 0))} of what it counts and "
+        f"{_fmt(float(look.get('belong') or 0))} belonged. What did not: "
+        f"{look.get('found') or 'not said'}. The team plans from this number, so it has to "
+        "say what it claims. Where the number is read from, set apart or remove what does "
+        "not belong, and stop more of it arriving if the team itself is the source. Keep "
+        "a record of what you set apart; do not delete what might be a real one. Then look "
+        f"again at what is left and record it: `cortiva measure looked --name {mid} "
+        '--seen <n> --belong <n> --found "<what remains wrong, or nothing>"`.'
+    )
+
+
+def record_look(
+    agents_dir: Path,
+    measure_id: str,
+    by: str,
+    *,
+    seen: int,
+    belong: int,
+    found: str = "",
+    now: datetime | None = None,
+) -> tuple[bool, str]:
+    """Record what somebody saw when they opened what a number counts."""
     state = load_state(agents_dir)
     entry = state.get(measure_id)
     if not isinstance(entry, dict):
-        return
-    entry["own"] = float(entry.get("own") or 0.0) + abs(amount)
-    names = [str(s) for s in entry.get("own_by") or []]
-    entry["own_by"] = sorted(set(names) | set(stations))[:6]
+        return False, f"no number '{measure_id}' has been read"
+    if seen < 0 or belong < 0 or belong > seen:
+        return False, "--belong is how many of the ones you looked at belong: 0 to --seen"
+    found = " ".join((found or "").split())[:300]
+    if belong < seen and not found:
+        return False, "say in --found what the ones that do not belong are"
+    if seen == 0 and not found:
+        return False, "say in --found what stands in the way of looking"
+    entry["looked"] = {
+        "at": (now or datetime.now(UTC)).isoformat(),
+        "by": by,
+        "seen": seen,
+        "belong": belong,
+        "found": found,
+        "value": entry.get("value"),
+    }
     _write_json(Path(agents_dir) / STATE_FILE, state)
+    return True, ""
+
+
+def _look_shown(look: dict[str, Any], now: datetime) -> str:
+    """What the last look says, beside the number."""
+    if not look:
+        return "; nobody has opened what it counts, so it is not known to be right"
+    age = _hours_between(str(look.get("at") or ""), now)
+    when = f"{_age(age)} ago" if age is not None else "earlier"
+    seen, belong = int(look.get("seen") or 0), int(look.get("belong") or 0)
+    if not seen:
+        return (
+            f"; {look.get('by')} could not open what it counts {when} "
+            f"({look.get('found')}), so it is not known to be right"
+        )
+    if belong < seen:
+        return (
+            f"; {look.get('by')} opened what it counts {when}: {belong} of {seen} belonged "
+            f"({look.get('found')}). Do not plan from the total until it is cleaned"
+        )
+    return f"; {look.get('by')} opened what it counts {when}: all {seen} looked at belonged"
 
 
 def context_block(
@@ -309,13 +420,8 @@ def context_block(
         else:
             moved = _hours_between(str(entry.get("moved_at") or ""), now)
             shown = _fmt(value) + (f", unchanged for {_age(moved)}" if moved is not None else "")
-            own = float(entry.get("own") or 0.0)
-            if own:
-                by = ", ".join(f"'{s}'" for s in entry.get("own_by") or [])
-                shown += (
-                    f"; {_fmt(own)} of its movement came while the team's own station {by} ran. "
-                    "What the team puts there itself is not somebody outside arriving"
-                )
+            if value:
+                shown += _look_shown(look_of(state, str(m["id"])), now)
             fed_by = drivers.get(str(m["id"])) or []
             # One driver is a funnel step: show how much of it came through.
             if len(fed_by) == 1 and not down:
@@ -348,5 +454,10 @@ def guide() -> str:
         'it feeds>"] [--better down]` declares one, or changes one of yours. Start with '
         "the number you are judged by, then declare what drives it, then what drives "
         "those. Leave out `--url` for a number nothing exposes yet: it stands as having "
-        "no source until someone builds one."
+        "no source until someone builds one.\n"
+        "- A number is somebody's count of things, and it is only as good as the things. "
+        '`cortiva measure looked --name <name> --seen <n> --belong <n> --found "<what '
+        'does not belong>" [--scrub-by <member>]` records what you saw when you opened '
+        "what it counts. Anyone may look behind any number, at any time, and should "
+        "before leaning on it."
     )

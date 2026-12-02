@@ -206,17 +206,113 @@ def test_a_credential_must_be_the_owners_own(tmp_path):
     assert not ok and "must be under" in why
 
 
-def test_a_number_moved_by_the_teams_own_station_says_so(tmp_path: Path) -> None:
+def test_a_number_nobody_has_opened_is_not_known_to_be_right(tmp_path: Path) -> None:
+    from datetime import UTC, datetime, timedelta
+
     from cortiva.core import measures as me
 
-    me._write_json(tmp_path / me.STATE_FILE, {"leads": {"value": 61.0}})
-    me.mark_own(tmp_path, "leads", 1.0, ["lead-capture-mission"])
-    me.mark_own(tmp_path, "leads", 1.0, ["lead-capture-mission"])
-    me.mark_own(tmp_path, "absent", 1.0, ["x"])
+    rows = [
+        {"id": "leads", "name": "Leads captured", "owner": "ceo", "what": "form entries, 7 days"},
+        {"id": "visits", "name": "Visits", "owner": "cto", "drives": "leads"},
+        {"id": "unread", "name": "Unread", "owner": "cto"},
+    ]
+    me._write_json(tmp_path / me.STATE_FILE, {"leads": {"value": 24.0}, "visits": {"value": 0}})
     state = me.load_state(tmp_path)
-    assert state["leads"]["own"] == 2.0
-    block = me.context_block(
-        [{"id": "leads", "name": "Leads captured", "owner": "ceo"}], state, "ceo"
+    # Only a number that reads something can be looked behind.
+    assert [m["id"] for m in me.due_looks(rows, state)] == ["leads"]
+    block = me.context_block(rows, state, "ceo")
+    assert "24; nobody has opened what it counts, so it is not known to be right" in block
+    text = me.look_text(rows[0], 24.0)
+    assert text.startswith(me.LOOK_MARK) and "not the total" in text
+    assert "--name leads" in text and "Do not change anything while you look" in text
+
+    # What was seen has to be said, and has to add up.
+    assert not me.record_look(tmp_path, "leads", "yuki", seen=6, belong=7)[0]
+    assert not me.record_look(tmp_path, "leads", "yuki", seen=24, belong=6)[0]
+    assert not me.record_look(tmp_path, "nope", "yuki", seen=1, belong=1)[0]
+    ok, _ = me.record_look(
+        tmp_path, "leads", "yuki", seen=24, belong=6, found="18 entered by our own station"
     )
-    assert "2 of its movement came while the team's own station 'lead-capture-mission' ran" in block
-    assert "is not somebody outside arriving" in block
+    assert ok
+    state = me.load_state(tmp_path)
+    assert me.due_looks(rows, state) == []
+    block = me.context_block(rows, state, "ceo")
+    assert "yuki opened what it counts" in block and "6 of 24 belonged" in block
+    assert "18 entered by our own station" in block
+    assert "Do not plan from the total until it is cleaned" in block
+    scrub = me.scrub_text(rows[0], me.look_of(state, "leads"))
+    assert scrub.startswith(me.SCRUB_MARK) and "do not delete what might be a real one" in scrub
+
+    # Cleaned and looked at again, it says so; a week on, it is due again.
+    assert me.record_look(tmp_path, "leads", "amara", seen=6, belong=6)[0]
+    state = me.load_state(tmp_path)
+    assert "all 6 looked at belonged" in me.context_block(rows, state, "ceo")
+    later = datetime.now(UTC) + timedelta(days=8)
+    assert [m["id"] for m in me.due_looks(rows, state, later)] == ["leads"]
+
+    # A number nobody can open is said to be that.
+    assert not me.record_look(tmp_path, "leads", "amara", seen=0, belong=0)[0]
+    assert me.record_look(tmp_path, "leads", "amara", seen=0, belong=0, found="no way in")[0]
+    block = me.context_block(rows, me.load_state(tmp_path), "ceo")
+    assert "could not open what it counts" in block and "no way in" in block
+
+
+def test_someone_beside_the_owner_looks_and_bad_data_becomes_work(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from cortiva.core import measures as me
+    from cortiva.core import missions as ms
+    from cortiva.core.agent import TaskQueue
+    from cortiva.core.fabric import Fabric
+
+    fab = Fabric.__new__(Fabric)
+    fab.agents_dir = tmp_path
+    fab.agents = {
+        n: SimpleNamespace(id=n, directory=tmp_path / n, task_queue=TaskQueue(tasks=[]))
+        for n in ("ceo", "yuki", "amara")
+    }
+    team = [{"mission_id": "m1", "title": "Leads", "team": list(fab.agents)}]
+    monkeypatch.setattr(ms, "load", lambda agents_dir: team)
+    me._write_json(
+        tmp_path / me.MEASURES_FILE,
+        {"measures": [{"id": "leads", "name": "Leads captured", "owner": "ceo"}]},
+    )
+    me._write_json(tmp_path / me.STATE_FILE, {"leads": {"value": 24.0}})
+
+    fab._ask_to_look_behind()
+    asked = {n: [t.description for t in a.task_queue.tasks] for n, a in fab.agents.items()}
+    # Not the one held to the number.
+    assert asked["ceo"] == []
+    looker = next(n for n, tasks in asked.items() if tasks)
+    assert asked[looker][0].startswith(me.LOOK_MARK)
+    # One look at a time, and not asked again the same day.
+    fab._ask_to_look_behind()
+    assert sum(len(a.task_queue.tasks) for a in fab.agents.values()) == 1
+
+    fab._chat_whoami = lambda token: (looker, "s")
+    said = asyncio.run(
+        fab._ipc_measure_looked(
+            token="t", name="Leads captured", seen=24, belong=6, found="18 are our own entries"
+        )
+    )
+    assert said["ok"] and "ceo has the cleaning of it as work" in said["text"]
+    clean = fab.agents["ceo"].task_queue.tasks[0].description
+    assert clean.startswith(me.SCRUB_MARK) and "18 are our own entries" in clean
+    assert "6 of 24 belonged" in me.context_block(
+        me.load(tmp_path), me.load_state(tmp_path), "yuki"
+    )
+    # The one who looked may name who cleans.
+    fab.agents["ceo"].task_queue.tasks.clear()
+    asyncio.run(
+        fab._ipc_measure_looked(
+            token="t", name="leads", seen=24, belong=6, found="spam", scrub_by="amara"
+        )
+    )
+    assert any(
+        t.description.startswith(me.SCRUB_MARK) for t in fab.agents["amara"].task_queue.tasks
+    )
+    bad = asyncio.run(fab._ipc_measure_looked(token="t", name="leads", seen=3, belong=9))
+    assert not bad["ok"]
