@@ -39,6 +39,17 @@ is turned to it, what is checked next, and what can truthfully be said to
 whoever set the mission. A team standing still is steered by its lead
 before anyone is asked for new ideas.
 
+A fault mended by one member often cannot reach the real thing until
+another has said yes to it. The first day a team worked this way it made
+21 checks, found nine faults and had thirteen mended and waiting within
+five hours, and one of the thirteen reached the real thing. The one
+member whose yes every change needed spent those hours on their own
+checks and their own mending, while "Yuki to approve PR #429" sat in the
+queue of the member who had asked, as that member's work (Mini-2, 3 Dec
+2026). So what waits on a yes is recorded as that: a teammate has it as
+their next work, ahead of what they would start, and someone outside the
+team is kept on the page for the lead to carry.
+
 Nothing here knows what any stage is. The stages, the checks and the
 verdicts are the team's own; this module holds the questions, keeps the
 answers and shows them back.
@@ -59,12 +70,19 @@ STAGES_FILE = ".mission_stages.json"
 CHECK_MARK = "Check what is already there"
 FIX_MARK = "Put in order"
 STEER_MARK = "Steering"
+YES_MARK = "Waits on your yes"
 
 MIN_STAGES = 3
 MAX_STAGES = 7
 MAX_CHECKS = 5
 MAX_FIXES = 3
 MAX_OWN = 3
+MAX_NEEDS = 3
+# The same yes is asked of the same person again no sooner than this.
+ASK_AGAIN_H = 3.0
+# Something a member said waits on someone outside the team stays on the
+# page this long after it was last said.
+WAIT_KEPT_H = 48.0
 # The lead looks again this long after the last look, sooner when the
 # team has found something new.
 REVIEW_EVERY_H = 24.0
@@ -86,6 +104,11 @@ PAIRED = (
 PRINCIPLE = (
     "What is already there is put in order before more is brought to it: whatever "
     "arrives at a stage that is not in order is lost there."
+)
+
+FINISH = (
+    "What one of you has finished and another has yet to say yes to is nearer the end "
+    "than anything not yet started: it comes first."
 )
 
 SYSTEM = "You lead a working team. Answer in the form asked for and nothing else."
@@ -422,8 +445,10 @@ def check_text(record: dict[str, Any], n: int, k: int, lead_name: str = "") -> s
         '--order <in-order|not-in-order|could-not-tell> --found "<what you saw, with '
         'figures, and where each is from>" --fix "<what should be put right, the costliest '
         'fault first; a semicolon between each>"`. Write only what you saw. Leave out '
-        "--fix where nothing needs putting right. For a fault only someone outside the "
-        "team can mend, name beside it one thing the team can do itself toward the same end."
+        "--fix where nothing needs putting right. A fault you name is yours to put right, "
+        "so name under --fix what your team can mend itself. What only someone else can do "
+        'or say yes to goes under `--needs "<who>: <what, and where it is>"`, with one '
+        "thing beside it under --fix that the team can do itself toward the same end."
     )
 
 
@@ -434,12 +459,91 @@ def fix_text(record: dict[str, Any], n: int, k: int, fix: str) -> str:
     return (
         f"{FIX_MARK} {n}.{k}: {fix}. You found this at stage {n} ({stage.get('name')}) of "
         f"'{record.get('title')}' when you checked \"{str(check.get('check'))[:160]}\". "
-        "Put it right on the real thing. What needs someone else's yes, put to them with "
-        "what it takes; it waits on them and you do not, so do meanwhile what your team "
-        "can do itself toward the same end. When it is done, look again the way you looked before and "
-        f"record what now reads differently: `cortiva stage found --mission "
-        f"{record.get('mission_id')} --stage {n} --check {k} --order <in-order|"
-        'not-in-order> --found "<what you see now>"`.'
+        "Put it right on the real thing. When your part is done, look again the way you "
+        "looked before and record what now reads differently: `cortiva stage found "
+        f"--mission {record.get('mission_id')} --stage {n} --check {k} --order <in-order|"
+        'not-in-order> --found "<what you see now>"`. If your part is done and it cannot '
+        "reach the real thing without someone else's yes (a review, an approval, a "
+        'signature, a setting only they can change), add `--needs "<who>: <what they say '
+        'yes to, and where it is>"`: a teammate then has it as their next work, and '
+        "someone outside the team is asked by your lead. It waits on them and you do not: "
+        "do meanwhile what your team can do itself toward the same end."
+    )
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(text or "").lower())[:60]
+
+
+def _refs(text: str) -> frozenset[str]:
+    """What an ask points at: the numbers in it. Two asks of one person
+    about the same numbered things are one ask, however each is worded."""
+    return frozenset(re.findall(r"\d{2,}", str(text or "")))
+
+
+def parse_needs(text: str) -> list[tuple[str, str]]:
+    """(who, what they must say yes to) for each line of ``--needs``."""
+    out: list[tuple[str, str]] = []
+    for part in str(text or "").split(";"):
+        who, sep, what = part.partition(":")
+        who = " ".join(who.split()).strip(" .,-")
+        what = " ".join(what.split()).rstrip(".")
+        if not sep or not who or "http" in who.lower() or len(who.split()) > 6:
+            continue
+        if len(what) >= 8:
+            out.append((who[:60], what[:300]))
+    return out[:MAX_NEEDS]
+
+
+def note_need(
+    agents_dir: Path,
+    mission_id: str,
+    n: int,
+    k: int,
+    who: str,
+    what: str,
+    by: str,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Keep on a check whose yes it waits on. True when this is to be put
+    to them now: it is new, or it was last put to them a while ago."""
+    records = load(agents_dir)
+    record = records.get(str(mission_id))
+    check = check_of(record, n, k) if record is not None else None
+    if check is None or not who.strip() or not what.strip():
+        return False
+    moment = _now(now)
+    needs: list[dict[str, str]] = check.setdefault("needs", [])
+    refs, plain = _refs(what), _norm(what)
+    for row in needs:
+        if str(row.get("who") or "").lower() != who.lower():
+            continue
+        was = str(row.get("what") or "")
+        if (refs and _refs(was) == refs) or (not refs and _norm(was) == plain):
+            since = _hours_since(str(row.get("at") or ""), moment)
+            if since is not None and since < ASK_AGAIN_H:
+                return False
+            row.update({"what": what[:300], "by": by, "at": moment.isoformat()})
+            save(agents_dir, records)
+            return True
+    needs.append({"who": who, "what": what[:300], "by": by, "at": moment.isoformat()})
+    del needs[:-12]
+    save(agents_dir, records)
+    return True
+
+
+def yes_text(record: dict[str, Any], n: int, k: int, asker: str, what: str) -> str:
+    """The task that puts a colleague's finished work in front of the one
+    whose yes it waits on."""
+    stage = stage_of(record, n) or {}
+    return (
+        f"{YES_MARK} {n}.{k}: {what}. {asker} has done their part of putting stage {n} "
+        f"({stage.get('name')}) of '{record.get('title')}' in order, and it cannot reach "
+        f"the real thing without you. {FINISH} Look at it now, ahead of anything you "
+        f"would start. Say yes where it is asked for, or say exactly what has to change "
+        f"and tell {asker} in the team's chat. If the yes is not yours to give, tell "
+        f"{asker} and your lead whose it is."
     )
 
 
@@ -477,6 +581,13 @@ def record_found(
     stamp = _now(now).isoformat()
     check.update({"order": verdict, "found": found[:900], "fixes": fixes, "at": stamp, "by": by})
     check.pop("again", None)
+    if verdict == "in order":
+        check.pop("needs", None)
+        record["waits"] = [
+            w
+            for w in record.get("waits") or []
+            if not (isinstance(w, dict) and (w.get("n"), w.get("k")) == (int(n), int(k)))
+        ]
     record["found_at"] = stamp
     save(agents_dir, records)
     return True, verdict, fixes
@@ -552,6 +663,13 @@ def page(record: dict[str, Any], *, for_member: str = "") -> str:
                     f"   - {st['n']}.{c['k']} {c['check']} — not looked at yet ({who}{again})"
                     + mine
                 )
+            for need in c.get("needs") or []:
+                yours = " ← waits on you" if for_member and need.get("who") == for_member else ""
+                lines.append(
+                    f"     Done by {need.get('by')} and waiting on a yes from "
+                    f"{need.get('who')} since {_when(str(need.get('at') or ''))}: "
+                    f"{need.get('what')}{yours}"
+                )
         own = [str(o) for o in st.get("own") or []]
         if own:
             lines.append("   The team could itself, waiting on nobody: " + "; ".join(own))
@@ -568,7 +686,7 @@ def page(record: dict[str, Any], *, for_member: str = "") -> str:
             + (f" The work goes first to stage {focus['n']}, {focus['name']}." if focus else "")
             + (f" {record.get('why')}" if record.get("why") else ""),
         ]
-    waits = [w for w in record.get("waits") or [] if isinstance(w, dict)]
+    waits = _waits_standing(record)
     if waits:
         lines += [
             "",
@@ -583,6 +701,22 @@ def page(record: dict[str, Any], *, for_member: str = "") -> str:
             *[f"- {x[:200]}" for x in later[-5:]],
         ]
     return "\n".join(lines)
+
+
+def _waits_standing(record: dict[str, Any], *, now: datetime | None = None) -> list[dict[str, Any]]:
+    """What waits on people outside the team: what the lead last said, and
+    what a member has said in the last couple of days."""
+    moment = _now(now)
+    out: list[dict[str, Any]] = []
+    for w in record.get("waits") or []:
+        if not isinstance(w, dict):
+            continue
+        if w.get("by"):
+            since = _hours_since(str(w.get("at") or ""), moment)
+            if since is None or since >= WAIT_KEPT_H:
+                continue
+        out.append(w)
+    return out
 
 
 def counts(record: dict[str, Any]) -> tuple[int, int, int]:
@@ -633,7 +767,8 @@ def review_prompt(
         "what was found costs most. A stage that waits on someone outside the team does not "
         "hold up the others. A member working on something else is turned to it. A member "
         "who is on it and moving is left alone. What you believed about a stage counts for "
-        f"nothing against what someone found when they looked. {PAIRED}\n"
+        f"nothing against what someone found when they looked. {PAIRED} {FINISH} Whoever's "
+        "yes it waits on is turned to it before anyone starts something new.\n"
         "Answer on these lines and nothing else:\n"
         "READY: <YES if everything your business owns on this way is in good enough order "
         "that more brought to it would not be lost; otherwise NO>\n"
@@ -643,8 +778,8 @@ def review_prompt(
         "CHECK: <member> | <stage number> | <a check not yet made, or worth making again "
         "now that something has changed>\n"
         "WAITS: <who outside the team> | <what only they can do>\n"
-        "OWN: <stage number> | <something the team can do itself, waiting on nobody, that "
-        "makes that stage do better>\n"
+        "OWN: <stage number> | <the member who does it> | <something the team can do "
+        "itself, waiting on nobody, that makes that stage do better>\n"
         "SAY: <where the mission stands, in two sentences, for the person who set it: only "
         "what was found above, with its figures>\n"
         "Give a TELL line only for a member who should change what they are doing, and a "
@@ -653,7 +788,8 @@ def review_prompt(
         "team does not hold goes under WAITS, with who holds it. No TELL has the team "
         "enter, submit or sign in place of the people the mission depends on. The faults "
         "found come before anything new. For every WAITS line there is an OWN or a TELL "
-        "beside it; a team with nothing to do but wait has not looked hard enough."
+        "beside it; a team with nothing to do but wait has not looked hard enough. An OWN "
+        "with nobody's name on it is done by nobody."
     )
     return "\n\n".join(parts)
 
@@ -667,6 +803,7 @@ def parse_review(answer: str) -> dict[str, Any]:
         "check": [],
         "waits": [],
         "own": [],
+        "own_by": [],
         "say": "",
     }
     for key, said in _lines(answer):
@@ -692,8 +829,16 @@ def parse_review(answer: str) -> dict[str, Any]:
         elif key == "OWN" and not said.upper().startswith("NONE"):
             ref, _, text = said.partition("|")
             m = re.search(r"\d+", ref)
-            if m and len(text.strip()) >= 8:
+            doer, bar, rest = text.partition("|")
+            if bar and len(rest.strip()) >= 8:
+                text = rest
+                doer = doer.strip().strip("<>").split("(")[0].strip()
+            else:
+                doer = ""
+            if m and len(text.strip()) >= 8 and len(out["own"]) < MAX_OWN:
                 out["own"].append((int(m.group(0)), " ".join(text.split())[:240]))
+                if doer:
+                    out["own_by"].append((doer, int(m.group(0)), " ".join(text.split())[:240]))
         elif key == "CHECK":
             bits = [b.strip() for b in said.split("|")]
             if len(bits) >= 3:
@@ -715,7 +860,14 @@ def record_review(
         record["ready"] = bool(review["ready"])
     if review.get("focus") and stage_of(record, int(review["focus"])) is not None:
         record["focus"] = int(review["focus"])
-    record["waits"] = [{"who": w, "what": t} for w, t in review.get("waits") or []]
+    moment = _now(now)
+    said = [{"who": w, "what": t} for w, t in review.get("waits") or []]
+    have = {(s["who"], s["what"]) for s in said}
+    record["waits"] = said + [
+        w
+        for w in _waits_standing(record, now=moment)
+        if w.get("by") and (w.get("who"), w.get("what")) not in have
+    ]
     for n, text in review.get("own") or []:
         stage = stage_of(record, int(n))
         if stage is None:
@@ -726,12 +878,12 @@ def record_review(
             del own[:-5]
     record["why"] = str(review.get("why") or record.get("why") or "")
     record["say"] = str(review.get("say") or record.get("say") or "")
-    record["reviewed_at"] = _now(now).isoformat()
+    record["reviewed_at"] = moment.isoformat()
     save(agents_dir, records)
     return record
 
 
-def can_prompt(text: str, lead_name: str, holds: str) -> str:
+def can_prompt(text: str, lead_name: str, holds: str, *, own: bool = False) -> str:
     """Asked of the member a lead has told to do something: can it be done
     with what the team holds?
 
@@ -740,8 +892,13 @@ def can_prompt(text: str, lead_name: str, holds: str) -> str:
     member had recorded that only the founder could (Mini-2, 3 Dec 2026).
     The one told to do a thing knows best whether it can be done; what
     cannot is waited on, and what can be done instead is done."""
+    opening = (
+        f"You named yourself as the one your team waits on for this: {text.strip()}"
+        if own
+        else f"{lead_name} asks you to do this next: {text.strip()}"
+    )
     return (
-        f"{lead_name} asks you to do this next: {text.strip()}\n\n"
+        f"{opening}\n\n"
         f"What your team holds today, and what it does not:\n{holds.strip()}\n"
         "What this does not say your team holds, it does not hold.\n\n"
         "Walk through what you are asked as if you were doing it this hour. List each "
@@ -777,18 +934,45 @@ def parse_can(answer: str) -> tuple[bool | None, str, str, str]:
     return held, missing, holder, instead
 
 
-def add_wait(agents_dir: Path, mission_id: str, who: str, what: str) -> None:
-    """Something found to wait on someone outside the team, kept on the page."""
+def add_wait(
+    agents_dir: Path,
+    mission_id: str,
+    who: str,
+    what: str,
+    *,
+    by: str = "",
+    n: int = 0,
+    k: int = 0,
+    now: datetime | None = None,
+) -> None:
+    """Something found to wait on someone outside the team, kept on the
+    page. Said by a member (``by``), it stays while it is still being said
+    and until the check it belongs to is in order: the lead's next steer
+    does not wipe it. A lead named herself as the holder of a key twice in
+    one day; each time the line was dropped and nothing was left on the
+    page to say the team waited on its owner (Mini-2, 3 Dec 2026)."""
     records = load(agents_dir)
     record = records.get(str(mission_id))
     if record is None or not what.strip():
         return
-    waits: list[dict[str, str]] = record.setdefault("waits", [])
-    row = {"who": who.strip() or "someone outside the team", "what": " ".join(what.split())[:300]}
-    if row not in waits:
-        waits.append(row)
-        del waits[:-8]
-        save(agents_dir, records)
+    waits: list[dict[str, Any]] = record.setdefault("waits", [])
+    who = who.strip() or "someone outside the team"
+    what = " ".join(what.split())[:300]
+    stamp = _now(now).isoformat()
+    for w in waits:
+        if isinstance(w, dict) and (w.get("who"), w.get("what")) == (who, what):
+            if by:
+                w.update({"by": by, "at": stamp})
+                save(agents_dir, records)
+            return
+    row: dict[str, Any] = {"who": who, "what": what}
+    if by:
+        row.update({"by": by, "at": stamp})
+    if n and k:
+        row.update({"n": int(n), "k": int(k)})
+    waits.append(row)
+    del waits[:-12]
+    save(agents_dir, records)
 
 
 def steer_text(record: dict[str, Any], lead_name: str, text: str) -> str:
@@ -797,6 +981,15 @@ def steer_text(record: dict[str, Any], lead_name: str, text: str) -> str:
         f"{STEER_MARK} from {lead_name or record.get('lead')}: {text} This comes ahead of "
         f"what you had, for '{record.get('title')}'. If something stops you, say what and "
         "to whom in the team's chat, and go on with what does not wait on it."
+    )
+
+
+def own_text(record: dict[str, Any], text: str) -> str:
+    """What a lead put their own name to, as their own task."""
+    return (
+        f"{STEER_MARK} of your own: {text} You put your own name to this for "
+        f"'{record.get('title')}'. Do it today, or say in the team's chat who holds what it "
+        "takes and go on with what does not wait on it."
     )
 
 
@@ -837,6 +1030,10 @@ def guide() -> str:
         "has the work going first.\n"
         "- `cortiva stage found --stage <n> --check <k> --order <in-order|not-in-order|"
         'could-not-tell> --found "<what you saw, with figures and where each is from>" '
-        '[--fix "<fault; fault>"]` records what you saw when you made a check. A fault you '
-        "name becomes your work to put right."
+        '[--fix "<fault; fault>"] [--needs "<who>: <what they say yes to, and where it '
+        'is>"]` records what you saw when you made a check. A fault you name under --fix '
+        "becomes your work to put right. What you have finished that cannot reach the real "
+        "thing without someone else's yes goes under --needs: a teammate has it as their "
+        "next work, someone outside the team is asked by your lead.\n"
+        f"- {FINISH}"
     )

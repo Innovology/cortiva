@@ -1618,6 +1618,7 @@ def cmd_stage(args: argparse.Namespace) -> None:
                 order=args.order,
                 found=args.found,
                 fix=args.fix,
+                needs=args.needs,
             )
         else:
             resp = client.send_sync("stage.list", token=token)
@@ -2275,6 +2276,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     stage_found.add_argument("--found", required=True, help="What you saw, with figures")
     stage_found.add_argument("--fix", default="", help="Faults to put right; semicolons between")
+    stage_found.add_argument(
+        "--needs",
+        default="",
+        help='Whose yes your finished part waits on: "<who>: <what, and where it is>"',
+    )
 
     measure_top = subparsers.add_parser(
         "measure", help="Numbers the company is held to, from a work session"

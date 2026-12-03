@@ -506,6 +506,9 @@ def test_the_member_told_says_whether_it_can_be_done_with_what_the_team_holds(
             "HOLDER: the owner\nINSTEAD: Export last month's lines by hand from the statement PDF\n"
         ),
         "asks you to do this next: Match the 14": "USES: the ledger\nHELD: YES\n",
+        "You named yourself as the one your team waits on for this: the portal login": (
+            "USES: the portal login\nHELD: NO\nMISSING: the portal login\nHOLDER: the bank\n"
+        ),
     }
     fab, mission, asked = _fabric(tmp_path, monkeypatch, answers)
     fab._what_is_held = lambda agent: "- ana: LEDGER_TOKEN\n- ben: nothing"
@@ -518,13 +521,20 @@ def test_the_member_told_says_whether_it_can_be_done_with_what_the_team_holds(
     assert ben.startswith("Steering from Lena: Export last month's lines by hand")
     assert "That takes what the team does not hold: the bank's portal login" in ben
     assert _tasks(fab, "ana")[0].startswith("Steering from Lena: Match the 14 lines")
-    # It is waited on, from whoever holds it; a member of the team is not someone outside it.
+    # It is waited on, from whoever holds it. A member of the team is not someone
+    # outside it: the lead, who named herself, is asked whether she holds it, and
+    # what she does not hold is waited on from whoever does.
     record = st.of(tmp_path, "m-1")
     assert record is not None
-    assert record["waits"] == [
-        {"who": "the bank", "what": "a new feed token"},
-        {"who": "the owner", "what": "the bank's portal login"},
+    assert [(w["who"], w["what"], w.get("by", "")) for w in record["waits"]] == [
+        ("the bank", "a new feed token", ""),
+        ("the owner", "the bank's portal login", "ben"),
+        ("the bank", "the portal login", "lead"),
     ]
+    assert _tasks(fab, "lead") == []
+    # The lead's next steer does not wipe what a member said the team waits on.
+    kept = st.record_review(tmp_path, "m-1", st.parse_review("READY: NO\nFOCUS: 3\n"))
+    assert kept is not None and [w["who"] for w in kept["waits"]] == ["the owner", "the bank"]
 
 
 def test_a_fault_found_again_is_not_made_into_work_again(tmp_path: Path, monkeypatch) -> None:
@@ -567,3 +577,133 @@ def test_a_fault_found_again_is_not_made_into_work_again(tmp_path: Path, monkeyp
         )
     )
     assert "is in order" in done["text"]
+
+
+def test_what_waits_on_a_teammates_yes_becomes_their_next_work(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    assert st.parse_needs(
+        "Ana: approve journal 1182 at https://ledger.example/review/1182; "
+        "approve it at https://ledger.example: nobody named; the owner: sign mandate form 77"
+    ) == [
+        ("Ana", "approve journal 1182 at https://ledger.example/review/1182"),
+        ("the owner", "sign mandate form 77"),
+    ]
+
+    fab, mission, _ = _fabric(tmp_path, monkeypatch, LAID)
+    asyncio.run(fab._lay_out_stages(fab.agents["lead"], mission))
+    fab._chat_whoami = lambda token: ("ben", "s")
+    found = "14 of 60 bank lines for November have no ledger entry against them"
+    asyncio.run(
+        fab._ipc_stage_found(
+            token="t", stage=3, check=1, order="not-in-order", found=found, fix="match the 14"
+        )
+    )
+    ana_before, ben_before = _tasks(fab, "ana"), _tasks(fab, "ben")
+
+    # Ben has done his part; it cannot reach the ledger without Ana's yes, and
+    # the bank mandate is the owner's to sign.
+    said = asyncio.run(
+        fab._ipc_stage_found(
+            token="t",
+            stage=3,
+            check=1,
+            order="not-in-order",
+            found=found + "; journal 1182 drafted to match them",
+            needs="the owner or Ana: approve journal 1182 in the review list; "
+            "the owner: sign bank mandate form 77; Ben: post it afterwards",
+        )
+    )
+
+    assert said["ok"] and "Ana now has it as their next work" in said["text"]
+    assert "waiting on the owner, for your lead to carry" in said["text"]
+    assert said["text"].endswith(
+        " Ana now has it as their next work; it is on the page as waiting on the owner, "
+        "for your lead to carry; do meanwhile what your team can do itself."
+    )
+    # It is Ana's work, ahead of what she had; it is not made Ben's again.
+    ana = _tasks(fab, "ana")
+    assert ana[0].startswith("Waits on your yes 3.1: approve journal 1182 in the review list.")
+    assert "Ben has done their part" in ana[0] and ana[1:] == ana_before
+    assert _tasks(fab, "ben") == ben_before
+    # Everyone sees it; the one whose yes it is sees that it is theirs.
+    assert "waiting on a yes from ana" in fab._stages_context(fab.agents["lead"])
+    assert "← waits on you" in fab._stages_context(fab.agents["ana"])
+    record = st.of(tmp_path, "m-1")
+    assert record is not None
+    assert [(w["who"], w["what"], w["by"], w["n"], w["k"]) for w in record["waits"]] == [
+        ("the owner", "sign bank mandate form 77", "ben", 3, 1)
+    ]
+    assert "- the owner: sign bank mandate form 77" in st.page(record)
+
+    # Said again in other words while Ana still has it, it is not given twice.
+    again = asyncio.run(
+        fab._ipc_stage_found(
+            token="t",
+            stage=3,
+            check=1,
+            order="not-in-order",
+            found=found + "; journal 1182 still waits",
+            needs="Ana: please approve journal #1182",
+        )
+    )
+    assert "Ana has already been asked for this" in again["text"]
+    assert _tasks(fab, "ana") == ana
+    # Some hours on, still waiting, it is put to her again.
+    later = datetime.now(UTC) + timedelta(hours=st.ASK_AGAIN_H + 1)
+    assert st.note_need(tmp_path, "m-1", 3, 1, "ana", "approve journal 1182", "ben", now=later)
+
+    # In order at last: nothing waits on anyone for it.
+    asyncio.run(
+        fab._ipc_stage_found(
+            token="t",
+            stage=3,
+            check=1,
+            order="in-order",
+            found="all 60 November bank lines now have a ledger entry against them",
+        )
+    )
+    record = st.of(tmp_path, "m-1")
+    assert record is not None and record["waits"] == []
+    assert "waiting on a yes" not in st.page(record)
+
+
+def test_what_the_team_can_do_itself_is_done_by_whoever_is_named(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import asyncio
+
+    answers = {
+        **LAID,
+        "You steer.": (
+            "READY: NO\nFOCUS: 3\nWHY: the bank feed is off.\n"
+            "WAITS: the bank | a new feed token\n"
+            "OWN: 3 | Ben | Export November's lines by hand from the statement\n"
+            "OWN: 2 | Lena | Write to the owner asking for the signed mandate\n"
+            "OWN: 2 | recode the Sundry entries\n"
+        ),
+    }
+    fab, mission, asked = _fabric(tmp_path, monkeypatch, answers)
+    lead = fab.agents["lead"]
+    asyncio.run(fab._lay_out_stages(lead, mission))
+    asyncio.run(fab._steer_stages(lead, mission))
+
+    steering = next(q for q in asked if "You steer." in q)
+    assert "OWN: <stage number> | <the member who does it> |" in steering
+    assert "yet to say yes to is nearer the end" in steering
+    # Named, it is that member's work; the lead's own name makes it the lead's.
+    assert _tasks(fab, "ben")[0].startswith(
+        "Steering from Lena: Export November's lines by hand from the statement"
+    )
+    assert _tasks(fab, "lead")[0].startswith(
+        "Steering of your own: Write to the owner asking for the signed mandate"
+    )
+    # All three are on the page; the one with no name on it is nobody's work.
+    record = st.of(tmp_path, "m-1")
+    assert record is not None
+    assert st.stage_of(record, 2)["own"] == [
+        "Write to the owner asking for the signed mandate",
+        "recode the Sundry entries",
+    ]
+    assert not any("recode the Sundry" in t for w in ("ana", "ben", "lead") for t in _tasks(fab, w))

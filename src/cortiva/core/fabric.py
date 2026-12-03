@@ -10250,16 +10250,20 @@ class Fabric:
             )
         )
         # Someone on the team is not someone outside it: a lead named
-        # herself as the one a key was waited on from.
+        # herself as the one a key was waited on from. What is said to wait
+        # on a member is put to that member, who says whether they hold it.
         outside = []
+        on_members: list[tuple[str, str]] = []
         for who_outside, what in review["waits"]:
-            if self._member_named(who_outside, team):
+            named = self._member_named(who_outside, team)
+            if named:
                 logger.info(
                     "Stages: %s named %s, who is on the team, as someone outside it (%s)",
                     lead.id,
                     who_outside[:40],
                     what[:120],
                 )
+                on_members.append((named, what))
             else:
                 outside.append((who_outside, what))
         review["waits"] = outside
@@ -10281,17 +10285,22 @@ class Fabric:
         )
         lead_name = self._lead_name(lead, team)
         holds = self._what_is_held(lead)
-        for said, text in review["tell"]:
-            who = self._member_named(said, team)
+        turned: set[tuple[str, str]] = set()
+
+        async def turn(who: str, text: str, *, own: bool = False) -> None:
+            """Give a member what the lead asks of them, once they have
+            said it can be done with what the team holds. ``own`` is the
+            lead's own name put to something."""
             member = self.agents.get(who)
-            if member is None or who == lead.id:
-                continue
+            if member is None or (who, text) in turned:
+                return
+            turned.add((who, text))
             # The one told to do a thing says whether it can be done.
             if holds:
                 try:
                     held, missing, holder, instead = _st.parse_can(
                         await self._ponder_as(
-                            member, _st.can_prompt(text, lead_name, holds), _st.SYSTEM
+                            member, _st.can_prompt(text, lead_name, holds, own=own), _st.SYSTEM
                         )
                     )
                 except Exception:
@@ -10307,15 +10316,33 @@ class Fabric:
                         holder[:60] or "not said",
                         text[:160],
                     )
-                    _st.add_wait(self.agents_dir, mid, holder, missing or text)
+                    if self._member_named(holder, team):
+                        holder = ""
+                    _st.add_wait(self.agents_dir, mid, holder, missing or text, by=who)
                     if not instead:
-                        continue
+                        return
                     text = (
                         f'{instead} (You were asked: "{text[:200]}". That takes what the '
                         f"team does not hold: {missing[:160] or 'not said'}.)"
                     )
-            if self._give_work(member, _st.steer_text(record, lead_name, text)):
+            work = _st.own_text(record, text) if own else _st.steer_text(record, lead_name, text)
+            if self._give_work(member, work):
                 logger.info("Stages: %s turns %s to: %s", lead.id, who, text[:200])
+
+        for said, text in review["tell"]:
+            who = self._member_named(said, team)
+            if who and who != lead.id:
+                await turn(who, text)
+        # Something the team can do itself is done by whoever's name is on it.
+        for said, _n, text in review["own_by"]:
+            who = self._member_named(said, team)
+            if who:
+                await turn(who, text, own=who == lead.id)
+        for who, what in on_members:
+            if who == lead.id:
+                await turn(who, what, own=True)
+            else:
+                await turn(who, f"The team is said to wait on you for this: {what}")
         if review["check"]:
             records = _st.load(self.agents_dir)
             live = records.get(mid)
@@ -10360,10 +10387,12 @@ class Fabric:
         order: str = "",
         found: str = "",
         fix: str = "",
+        needs: str = "",
         **_: Any,
     ) -> dict[str, Any]:
         """A work session records what it saw when it made a check. A fault
-        it names becomes its agent's work to put right."""
+        it names becomes its agent's work to put right; what it has done
+        that waits on someone else's yes is put to them."""
         from cortiva.core import missions as _ms
         from cortiva.core import stages as _st
 
@@ -10394,6 +10423,10 @@ class Fabric:
         if not ok:
             return {"ok": False, "error": said}
         record = _st.of(self.agents_dir, mid) or {}
+        asked = ""
+        if said != "in order" and str(needs or "").strip():
+            asked = self._ask_for_yes(agent, mid, record, int(stage), int(check), needs)
+            record = _st.of(self.agents_dir, mid) or record
         if still and said == "not in order":
             # Found faulty before and faulty still: the mending is already
             # somebody's. Looked at again and again while a fix waited on a
@@ -10411,7 +10444,7 @@ class Fabric:
                 "ok": True,
                 "text": f"recorded: check {stage}.{check} is still not in order. The mending "
                 "is already given; record again when something on the real thing has changed, "
-                "not before.",
+                f"not before.{asked}",
             }
         logger.info(
             "Stages: %s looked at %s.%s and found it %s: %s",
@@ -10442,8 +10475,77 @@ class Fabric:
         return {
             "ok": True,
             "text": f"recorded: check {stage}.{check} is {said}. Your lead and the team now "
-            f"see what you found.{tail}",
+            f"see what you found.{tail}{asked}",
         }
+
+    def _ask_for_yes(
+        self,
+        agent: Agent,
+        mid: str,
+        record: dict[str, Any],
+        stage: int,
+        check: int,
+        needs: str,
+    ) -> str:
+        """Put what waits on someone's yes where it will be answered. A
+        teammate has it as their next work, ahead of what they would
+        start; someone outside the team is kept on the page for the lead
+        to carry. Returns what to tell the member who asked."""
+        import re as _re
+
+        from cortiva.core import missions as _ms
+        from cortiva.core import stages as _st
+
+        m = next((x for x in _ms.load(self.agents_dir) if str(x["mission_id"]) == mid), None)
+        team = self._mission_team(m) if m is not None else []
+        asker = next((name for aid, name, _ in team if aid == agent.id and name), agent.id)
+        told: list[str] = []
+        for said, what in _st.parse_needs(needs):
+            names = [x for x in _re.split(r"\s*(?:,|/|&|\bor\b|\band\b)\s*", said) if x.strip()]
+            members = [w for w in (self._member_named(x, team) for x in names) if w]
+            mates = [w for w in members if w != agent.id and w in self.agents]
+            if mates:
+                # Where a teammate's yes will do, it is asked of the teammate.
+                who = mates[0]
+                name = next((nm for aid, nm, _ in team if aid == who and nm), who)
+                if not _st.note_need(self.agents_dir, mid, stage, check, who, what, agent.id):
+                    told.append(f"{name} has already been asked for this")
+                    continue
+                if self._give_work(
+                    self.agents[who], _st.yes_text(record, stage, check, asker, what)
+                ):
+                    logger.info(
+                        "Stages: %s has done their part at %s.%s; it waits on %s's yes, "
+                        "now %s's next work: %s",
+                        agent.id,
+                        stage,
+                        check,
+                        who,
+                        who,
+                        what[:160],
+                    )
+                told.append(f"{name} now has it as their next work")
+            elif members:
+                continue  # their own to do
+            else:
+                _st.note_need(self.agents_dir, mid, stage, check, said, what, agent.id)
+                _st.add_wait(self.agents_dir, mid, said, what, by=agent.id, n=stage, k=check)
+                logger.info(
+                    "Stages: %s has done their part at %s.%s; it waits on %s, outside the team: %s",
+                    agent.id,
+                    stage,
+                    check,
+                    said[:60],
+                    what[:160],
+                )
+                told.append(
+                    f"it is on the page as waiting on {said}, for your lead to carry; do "
+                    "meanwhile what your team can do itself"
+                )
+        if not told:
+            return ""
+        joined = "; ".join(told)
+        return f" {joined[:1].upper()}{joined[1:]}."
 
     def _kick_measure_probe(self) -> None:
         """Read every declared number if a read is due and none is running.
