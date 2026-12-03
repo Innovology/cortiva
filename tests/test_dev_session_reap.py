@@ -154,3 +154,32 @@ def test_a_running_session_is_known_by_its_task_not_its_line(tmp_path: Path):
     moved = Task(id="task-9", description="Fix asset routing on admin")
     assert f._dispatch_dev_session(SimpleNamespace(id="a1"), moved) is True
     assert moved.status == "in_progress"
+
+
+@pytest.mark.asyncio
+async def test_a_finished_session_is_told_to_the_members_watcher(tmp_path: Path):
+    from cortiva.core import watcher as wa
+
+    f = _fabric(tmp_path)
+    t = Task(id="t1", description="Fix CI on PR 12", status="in_progress")
+    agent = _agent(t)
+    agent.directory = tmp_path / "agents" / "a1"
+    f._watch_notes()[("a1", "t1")] = [{"kind": "recovery", "text": "rerun replays the old body"}]
+    f.dev_sessions._completed["a1"].append(
+        SessionResult(
+            agent_id="a1",
+            task_id="t1",
+            ok=True,
+            outcome="fixed it",
+            tools_used=3,
+            meta={"trail": ["Bash: gh pr checks 12", "Bash: git push"]},
+        )
+    )
+    await f._reap_dev_sessions(agent)
+
+    (seen,), _ = wa._unread(agent.directory)
+    assert seen["kind"] == "did" and seen["task_key"] == "fix ci on pr 12"
+    assert seen["said"] == "fixed it"
+    assert seen["trail"] == ["Bash: gh pr checks 12", "Bash: git push"]
+    assert seen["notes"] == [{"kind": "recovery", "text": "rerun replays the old body"}]
+    assert f._watch_notes() == {}
