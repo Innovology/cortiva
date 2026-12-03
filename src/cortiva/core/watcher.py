@@ -362,10 +362,12 @@ async def reported_done(
     exact = [o for o in opened if o.get("task_key") == task_key]
     if exact:
         return exact[-1]
-    listed = "\n".join(f"{i}. {str(o.get('desc'))[:200]}" for i, o in enumerate(opened, 1))
+    # Work made from one template opens with the same two hundred characters
+    # (two different ideas were taken for one: Mini-2, 3 Dec 2026).
+    listed = "\n".join(f"{i}. {str(o.get('desc'))[:600]}" for i, o in enumerate(opened, 1))
     reply = _first_line(
         await ask(
-            f"A colleague has been asked to do this:\n{desc[:400]}\n\n"
+            f"A colleague has been asked to do this:\n{desc[:600]}\n\n"
             f"Pieces of work they recently reported done:\n{listed}\n\n"
             "Is what they are asked now the very same piece of work as one of those (the "
             "same pull request, the same document, the same person to answer), given to "
@@ -488,7 +490,7 @@ async def think(
                 {
                     "task_key": key,
                     "at": now,
-                    "desc": str(ev.get("desc") or "")[:300],
+                    "desc": str(ev.get("desc") or "")[:600],
                     "said": str(ev.get("said") or "")[:400],
                 }
             )
