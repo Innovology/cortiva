@@ -10249,6 +10249,20 @@ class Fabric:
                 _st.SYSTEM,
             )
         )
+        # Someone on the team is not someone outside it: a lead named
+        # herself as the one a key was waited on from.
+        outside = []
+        for who_outside, what in review["waits"]:
+            if self._member_named(who_outside, team):
+                logger.info(
+                    "Stages: %s named %s, who is on the team, as someone outside it (%s)",
+                    lead.id,
+                    who_outside[:40],
+                    what[:120],
+                )
+            else:
+                outside.append((who_outside, what))
+        review["waits"] = outside
         record = _st.record_review(self.agents_dir, mid, review) or record
         total, looked, faulty = _st.counts(record)
         logger.info(
@@ -10266,11 +10280,40 @@ class Fabric:
             str(record.get("why") or "")[:200],
         )
         lead_name = self._lead_name(lead, team)
+        holds = self._what_is_held(lead)
         for said, text in review["tell"]:
             who = self._member_named(said, team)
             member = self.agents.get(who)
             if member is None or who == lead.id:
                 continue
+            # The one told to do a thing says whether it can be done.
+            if holds:
+                try:
+                    held, missing, holder, instead = _st.parse_can(
+                        await self._ponder_as(
+                            member, _st.can_prompt(text, lead_name, holds), _st.SYSTEM
+                        )
+                    )
+                except Exception:
+                    logger.debug("could not ask %s whether it can be done", who, exc_info=True)
+                    held, missing, holder, instead = None, "", "", ""
+                if held is False:
+                    logger.info(
+                        "Stages: %s cannot do what %s asked with what the team holds "
+                        "(missing: %s; held by: %s): %s",
+                        who,
+                        lead.id,
+                        missing[:140] or "not said",
+                        holder[:60] or "not said",
+                        text[:160],
+                    )
+                    _st.add_wait(self.agents_dir, mid, holder, missing or text)
+                    if not instead:
+                        continue
+                    text = (
+                        f'{instead} (You were asked: "{text[:200]}". That takes what the '
+                        f"team does not hold: {missing[:160] or 'not said'}.)"
+                    )
             if self._give_work(member, _st.steer_text(record, lead_name, text)):
                 logger.info("Stages: %s turns %s to: %s", lead.id, who, text[:200])
         if review["check"]:
@@ -10336,6 +10379,8 @@ class Fabric:
             if got is None:
                 return {"ok": False, "error": "no way to the end is laid out for your mission"}
             mid = str(got[0]["mission_id"])
+        before = _st.check_of(_st.of(self.agents_dir, mid) or {}, int(stage), int(check)) or {}
+        still = before.get("order") == "not in order" and not before.get("again")
         ok, said, fixes = _st.record_found(
             self.agents_dir,
             mid,
@@ -10349,6 +10394,25 @@ class Fabric:
         if not ok:
             return {"ok": False, "error": said}
         record = _st.of(self.agents_dir, mid) or {}
+        if still and said == "not in order":
+            # Found faulty before and faulty still: the mending is already
+            # somebody's. Looked at again and again while a fix waited on a
+            # colleague, one check made nine pieces of work out of status
+            # notes ("requests sent to both inboxes") in an hour (Mini-2,
+            # 3 Dec 2026).
+            logger.info(
+                "Stages: %s looked at %s.%s again and it is still not in order: %s",
+                agent.id,
+                stage,
+                check,
+                " ".join(str(found).split())[:200],
+            )
+            return {
+                "ok": True,
+                "text": f"recorded: check {stage}.{check} is still not in order. The mending "
+                "is already given; record again when something on the real thing has changed, "
+                "not before.",
+            }
         logger.info(
             "Stages: %s looked at %s.%s and found it %s: %s",
             agent.id,

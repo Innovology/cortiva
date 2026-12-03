@@ -401,7 +401,10 @@ def test_the_lead_turns_members_to_what_comes_first(tmp_path: Path, monkeypatch)
 
     asyncio.run(fab._steer_stages(lead, mission))
 
-    assert "What each member finished since you last looked" in asked[-1]
+    steering = next(q for q in asked if "You steer." in q)
+    assert "What each member finished since you last looked" in steering
+    # Each member told to do something is asked whether it can be done.
+    assert any("Lena asks you to do this next: Leave the coding" in q for q in asked)
     assert _tasks(fab, "ana")[0].startswith(
         "Steering from Lena: Leave the coding and match the 14 bank lines with Ben first."
     )
@@ -472,3 +475,95 @@ def test_the_lead_steers_with_what_the_team_holds_in_front_of_them() -> None:
     assert "goes under WAITS, with who holds it" in prompt
     assert "enter, submit or sign in place of the people the mission depends on" in prompt
     assert "The faults found come before anything new" in prompt
+
+
+def test_the_member_told_says_whether_it_can_be_done_with_what_the_team_holds(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import asyncio
+
+    prompt = st.can_prompt("Set the mail key on the host.", "Lena", "- ben: GH_TOKEN")
+    assert "Walk through what you are asked as if you were doing it this hour" in prompt
+    assert st.parse_can("USES: host login\nHELD: NO\nMISSING: host login\nHOLDER: the owner\n") == (
+        False,
+        "host login",
+        "the owner",
+        "",
+    )
+    assert st.parse_can("HELD: YES\nMISSING: none\n")[0] is True
+
+    answers = {
+        **LAID,
+        "You steer.": (
+            "READY: NO\nFOCUS: 3\nWHY: the bank feed is off.\n"
+            "TELL: Ben | Turn the bank feed back on in the bank's portal.\n"
+            "TELL: Ana | Match the 14 lines from the ledger.\n"
+            "WAITS: Lena | the portal login\n"
+            "WAITS: the bank | a new feed token\n"
+        ),
+        "asks you to do this next: Turn the bank feed": (
+            "USES: the bank's portal login\nHELD: NO\nMISSING: the bank's portal login\n"
+            "HOLDER: the owner\nINSTEAD: Export last month's lines by hand from the statement PDF\n"
+        ),
+        "asks you to do this next: Match the 14": "USES: the ledger\nHELD: YES\n",
+    }
+    fab, mission, asked = _fabric(tmp_path, monkeypatch, answers)
+    fab._what_is_held = lambda agent: "- ana: LEDGER_TOKEN\n- ben: nothing"
+    lead = fab.agents["lead"]
+    asyncio.run(fab._lay_out_stages(lead, mission))
+    asyncio.run(fab._steer_stages(lead, mission))
+
+    # What cannot be done is not handed over as work; what can be done instead is.
+    ben = _tasks(fab, "ben")[0]
+    assert ben.startswith("Steering from Lena: Export last month's lines by hand")
+    assert "That takes what the team does not hold: the bank's portal login" in ben
+    assert _tasks(fab, "ana")[0].startswith("Steering from Lena: Match the 14 lines")
+    # It is waited on, from whoever holds it; a member of the team is not someone outside it.
+    record = st.of(tmp_path, "m-1")
+    assert record is not None
+    assert record["waits"] == [
+        {"who": "the bank", "what": "a new feed token"},
+        {"who": "the owner", "what": "the bank's portal login"},
+    ]
+
+
+def test_a_fault_found_again_is_not_made_into_work_again(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+
+    fab, mission, _ = _fabric(tmp_path, monkeypatch, LAID)
+    asyncio.run(fab._lay_out_stages(fab.agents["lead"], mission))
+    fab._chat_whoami = lambda token: ("ben", "s")
+    found = "14 of 60 bank lines for November have no ledger entry against them"
+
+    first = asyncio.run(
+        fab._ipc_stage_found(
+            token="t", stage=3, check=1, order="not-in-order", found=found, fix="match the 14"
+        )
+    )
+    assert "1 fault(s) you named are now your work" in first["text"]
+    held = len(_tasks(fab, "ben"))
+
+    again = asyncio.run(
+        fab._ipc_stage_found(
+            token="t",
+            stage=3,
+            check=1,
+            order="not-in-order",
+            found=found + "; asked Ana to approve",
+            fix="asked Ana to approve; waiting",
+        )
+    )
+    assert again["ok"] and "still not in order" in again["text"]
+    assert len(_tasks(fab, "ben")) == held
+
+    # Put right and looked at again, it is recorded as in order.
+    done = asyncio.run(
+        fab._ipc_stage_found(
+            token="t",
+            stage=3,
+            check=1,
+            order="in-order",
+            found="all 60 November bank lines now have a ledger entry against them",
+        )
+    )
+    assert "is in order" in done["text"]

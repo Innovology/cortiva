@@ -731,6 +731,66 @@ def record_review(
     return record
 
 
+def can_prompt(text: str, lead_name: str, holds: str) -> str:
+    """Asked of the member a lead has told to do something: can it be done
+    with what the team holds?
+
+    With what the team holds in front of her, a lead still told her CTO to
+    set two variables in a host nobody on the team can open, an hour after a
+    member had recorded that only the founder could (Mini-2, 3 Dec 2026).
+    The one told to do a thing knows best whether it can be done; what
+    cannot is waited on, and what can be done instead is done."""
+    return (
+        f"{lead_name} asks you to do this next: {text.strip()}\n\n"
+        f"What your team holds today, and what it does not:\n{holds.strip()}\n"
+        "What this does not say your team holds, it does not hold.\n\n"
+        "Walk through what you are asked as if you were doing it this hour. List each "
+        "account, access, tool and yes it uses, and look for each above.\n"
+        "Answer on these lines and nothing else:\n"
+        "USES: <each thing it uses, separated by semicolons>\n"
+        "HELD: <YES if your team holds every one of them; otherwise NO>\n"
+        "MISSING: <what it uses that your team does not hold; leave out if none>\n"
+        "HOLDER: <who outside your team holds that, if you know; leave out if none>\n"
+        "INSTEAD: <only if HELD is NO: the part of what you were asked that you can do "
+        "today with what your team holds, or one other thing toward the same end that "
+        "you can. Say exactly what you will do>"
+    )
+
+
+def parse_can(answer: str) -> tuple[bool | None, str, str, str]:
+    """(held, what is missing, who holds it, what the member can do
+    instead). ``held`` is None when no verdict was given: the work then
+    stands as asked."""
+    held: bool | None = None
+    missing = holder = instead = ""
+    for key, said in _lines(answer):
+        if key == "HELD" and held is None:
+            word = (said.upper().lstrip("<").split() or [""])[0].strip(".,;:")
+            held = True if word == "YES" else False if word == "NO" else None
+        elif key == "MISSING" and not missing and not said.upper().startswith("NONE"):
+            missing = said[:300]
+        elif key == "HOLDER" and not holder and not said.upper().startswith("NONE"):
+            holder = said[:80]
+        elif key == "INSTEAD" and not instead and len(said) >= 12:
+            if not said.upper().startswith("NONE"):
+                instead = said[:500]
+    return held, missing, holder, instead
+
+
+def add_wait(agents_dir: Path, mission_id: str, who: str, what: str) -> None:
+    """Something found to wait on someone outside the team, kept on the page."""
+    records = load(agents_dir)
+    record = records.get(str(mission_id))
+    if record is None or not what.strip():
+        return
+    waits: list[dict[str, str]] = record.setdefault("waits", [])
+    row = {"who": who.strip() or "someone outside the team", "what": " ".join(what.split())[:300]}
+    if row not in waits:
+        waits.append(row)
+        del waits[:-8]
+        save(agents_dir, records)
+
+
 def steer_text(record: dict[str, Any], lead_name: str, text: str) -> str:
     """What a lead tells a member to do next, as that member's task."""
     return (
