@@ -348,6 +348,37 @@ async def _why_back(ask: Ask, proc: dict[str, Any], before: dict[str, Any], reas
     return reply[:400] or "not known"
 
 
+async def reported_done(
+    ask: Ask, proc: dict[str, Any], desc: str, task_key: str
+) -> dict[str, Any] | None:
+    """The earlier report, if this piece of work was already reported done
+    and has not yet been seen to hold. The same work comes round under new
+    words (a review of one pull request was asked for twice in twenty
+    minutes, worded differently: Mini-2, 3 Dec 2026), so where the words
+    differ the small model is asked."""
+    opened = [o for o in proc.get("open") or [] if isinstance(o, dict)][-6:]
+    if not opened:
+        return None
+    exact = [o for o in opened if o.get("task_key") == task_key]
+    if exact:
+        return exact[-1]
+    listed = "\n".join(f"{i}. {str(o.get('desc'))[:200]}" for i, o in enumerate(opened, 1))
+    reply = _first_line(
+        await ask(
+            f"A colleague has been asked to do this:\n{desc[:400]}\n\n"
+            f"Pieces of work they recently reported done:\n{listed}\n\n"
+            "Is what they are asked now the very same piece of work as one of those (the "
+            "same pull request, the same document, the same person to answer), given to "
+            "them again? Work of the same kind on a different thing does not count. Reply "
+            "with the number, or NONE. Nothing else."
+        )
+    )
+    m = re.search(r"\d+", reply)
+    if not m or re.match(r"(?i)^none\b", reply) or not 1 <= int(m.group(0)) <= len(opened):
+        return None
+    return opened[int(m.group(0)) - 1]
+
+
 def _came_back(proc: dict[str, Any], task_key: str, why: str, now: float) -> dict[str, Any] | None:
     """Count a piece of work that was reported done and is with the member again."""
     opened = [o for o in proc.get("open") or [] if o.get("task_key") == task_key]
@@ -420,6 +451,10 @@ async def think(
             else:
                 proc = got
         assert proc is not None
+        earlier = await reported_done(ask, proc, str(ev.get("desc") or ""), key)
+        if earlier is not None and earlier.get("task_key"):
+            # The same piece of work, whatever it was called this time.
+            key = str(earlier["task_key"])
         if key and any(o.get("task_key") == key for o in proc.get("open") or []):
             # Reported done before, and here it is being done again.
             before = [o for o in proc["open"] if o.get("task_key") == key][-1]
@@ -523,14 +558,29 @@ async def match(agent_dir: Path, desc: str, task_key: str, ask: Ask) -> dict[str
     return have[int(m.group(0)) - 1]
 
 
-def block(p: dict[str, Any], task_key: str = "") -> str:
+def _ago(seconds: float) -> str:
+    if seconds < 5400:
+        return f"{max(1, round(seconds / 60))} minutes"
+    if seconds < 172800:
+        return f"{round(seconds / 3600)} hours"
+    return f"{round(seconds / 86400)} days"
+
+
+def block(
+    p: dict[str, Any],
+    task_key: str = "",
+    *,
+    earlier: dict[str, Any] | None = None,
+    now: float | None = None,
+) -> str:
     """A procedure, as shown to the session about to do that kind of work."""
     lines = [
         f"## 🧰 You have done this kind of work before: {p['kind']}",
         f"Your record on it: {_record(p)}. Whether it stayed done is what the world "
         "showed afterwards, not what was reported.",
     ]
-    back = (p.get("backs") or {}).get(task_key) if task_key else None
+    back_key = str((earlier or {}).get("task_key") or task_key)
+    back = (p.get("backs") or {}).get(back_key) if back_key else None
     if back and int(back.get("n") or 0) >= 1:
         n = int(back["n"])
         lines.append(
@@ -539,6 +589,16 @@ def block(p: dict[str, Any], task_key: str = "") -> str:
             "Done the same way it will come back again: change the way, or say plainly what "
             "stops it and who can move that."
         )
+    if earlier is not None:
+        since = (time.time() if now is None else now) - float(earlier.get("at") or 0)
+        lines.append(
+            f"\nYou reported this same piece of work done {_ago(since)} ago, saying: "
+            f'"{str(earlier.get("said") or "")[:300]}"\n'
+            "It is with you again. First find out what has changed since then. If nothing "
+            "has, do not do it over: say that it stands and what it now waits on. If "
+            "something has, do only what that change calls for."
+        )
+        task_key = str(earlier.get("task_key") or task_key)
     if p.get("steps"):
         lines.append("\nHow you do it:\n" + str(p["steps"]))
     if p.get("traps"):

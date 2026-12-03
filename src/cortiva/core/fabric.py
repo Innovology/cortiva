@@ -4433,10 +4433,26 @@ class Fabric:
             logger.debug("watcher match failed for %s", agent.id, exc_info=True)
             proc = None
         if proc is not None:
-            ctx = {
-                **ctx,
-                "prompt": ctx["prompt"] + "\n\n" + _wa.block(proc, _task_key(task.description)),
-            }
+            try:
+                earlier = await asyncio.wait_for(
+                    _wa.reported_done(
+                        self._watcher_ask(agent),
+                        proc,
+                        str(task.description),
+                        _task_key(task.description),
+                    ),
+                    timeout=30.0,
+                )
+            except Exception:  # noqa: BLE001
+                earlier = None
+            if earlier is not None:
+                logger.info(
+                    "Watcher: %s is given again what it reported done: %s",
+                    agent.id,
+                    str(earlier.get("desc"))[:80],
+                )
+            shown = _wa.block(proc, _task_key(task.description), earlier=earlier)
+            ctx = {**ctx, "prompt": ctx["prompt"] + "\n\n" + shown}
             logger.info(
                 "Watcher: %s starts from its procedure for: %s", agent.id, proc["kind"][:80]
             )

@@ -227,3 +227,47 @@ async def test_steps_naming_somewhere_the_record_does_not_are_thrown_away(tmp_pa
     _did(tmp_path, "pr 12")
     await wa.think(tmp_path, Small(kind="Rebase a pull request", steps=made_up), now=1000.0)
     assert wa.load(tmp_path)[0]["steps"] == ""
+
+
+@pytest.mark.asyncio
+async def test_the_same_work_under_new_words_is_known_as_already_reported_done(
+    tmp_path: Path,
+) -> None:
+    class Sees(Small):
+        async def __call__(self, prompt: str) -> str:
+            if "the very same piece of work" in prompt:
+                self.asked.append(prompt)
+                return self.answers.get("piece", "NONE")
+            return await super().__call__(prompt)
+
+    small = Sees(kind="Review a pull request", same="1", piece="1")
+    _did(tmp_path, "review pr 425 per yuki")
+    await wa.think(tmp_path, small, now=1000.0)
+    (proc,) = wa.load(tmp_path)
+
+    # Before the work starts: the session is told it already reported this done.
+    earlier = await wa.reported_done(
+        small, proc, "Review PR #425 for alignment", "review pr 425 for"
+    )
+    assert earlier is not None
+    shown = wa.block(proc, "review pr 425 for", earlier=earlier, now=1000.0 + 20 * 60)
+    assert "You reported this same piece of work done 20 minutes ago" in shown
+    assert "do not do it over" in shown
+
+    # After it is done again anyway: it counts as having come back.
+    wa.saw(
+        tmp_path,
+        "did",
+        task_key="review pr 425 for",
+        desc="Review PR #425 for alignment",
+        said="Done.",
+    )
+    changed = await wa.think(tmp_path, small, now=2200.0)
+    assert [c["what"] for c in changed] == ["back", "again"]
+    assert wa.load(tmp_path)[0]["came_back"] == 1
+
+    # Work of the same kind on a different thing is not the same piece.
+    other = Sees(piece="NONE")
+    assert (
+        await wa.reported_done(other, wa.load(tmp_path)[0], "Review PR #9", "review pr 9") is None
+    )
