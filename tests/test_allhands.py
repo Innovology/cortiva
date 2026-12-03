@@ -198,5 +198,26 @@ def test_the_stand_up_pairs_what_waits_with_what_does_not() -> None:
     assert "Waiting is not on the list" in floor
     # Whoever leads carries what waits on people outside; nobody stops for it.
     assert "they do not stop for it" in ah.ANSWER
-    assert "what you are doing about it today" in ah.CLOSING
+    assert "what you are asking them for today" in ah.CLOSING
     assert "none that needs what your team does not hold" in ah.CLOSING
+
+
+def test_nobody_at_the_stand_up_promises_what_the_team_does_not_hold() -> None:
+    from cortiva.core import routes as rt
+
+    page = (
+        "## What we sell and to whom\nBooks.\n\n## What we have already made or published\n"
+        "Nothing.\n\n## What we hold\nA read-only bank token. We cannot use the tax portal.\n\n"
+        "## How people find us now\nWord of mouth.\n\n## Who is already here\nSix shops.\n"
+    )
+    held = rt.held(page)
+    assert held.startswith("What we hold") and "cannot use the tax portal" in held
+    assert "Word of mouth" not in held and rt.held("no such heading") == ""
+
+    floor = ah.FLOOR.format(convener="Hana")
+    assert "promised something that takes what your team does not hold" in floor
+    assert "you can ask for a key or an access, you cannot produce one" in ah.ANSWER
+    assert "Ask nobody to stand in for the people the work is for" in ah.ANSWER
+    assert "faults the team found, those come first" in ah.CLOSING
+    assert "take none on yourself that you cannot do with what you hold" in ah.CLOSING
+    assert "yours to ask for, not to promise" in ah.OPENING

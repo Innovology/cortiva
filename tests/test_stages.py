@@ -459,3 +459,16 @@ def test_a_team_standing_still_is_steered_by_its_lead_not_asked_for_ideas(
     # And a bolder idea for bringing more in waits on the page.
     assert fab._kept_for_later(fab.agents["ana"], "Advertise in the trade paper") is True
     assert "Advertise in the trade paper" in fab._stages_context(fab.agents["ben"])
+
+
+def test_the_lead_steers_with_what_the_team_holds_in_front_of_them() -> None:
+    record = _record()
+    team = [("lead", "Lena", "Lead"), ("ana", "Ana", "Bookkeeper")]
+    holds = "- ana: BANK_READ_TOKEN\n- lead: nothing\nWhat we cannot use today: the tax portal"
+    prompt = st.review_prompt(MISSION, record, team, {}, holds=holds)
+    assert "What your team holds today, and what it does not:\n- ana: BANK_READ_TOKEN" in prompt
+    assert "What this does not say your team holds, it does not hold." in prompt
+    # A thing only someone else can do is waited on and asked for, not promised or faked.
+    assert "goes under WAITS, with who holds it" in prompt
+    assert "enter, submit or sign in place of the people the mission depends on" in prompt
+    assert "The faults found come before anything new" in prompt

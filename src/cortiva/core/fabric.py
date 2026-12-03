@@ -9141,6 +9141,7 @@ class Fabric:
             logger.debug("all-hands: recall failed for %s", agent.id, exc_info=True)
         blocks = [
             self._stages_context(agent),
+            self._team_holds_context(agent),
             self._standup_finished_context(agent, record, names, convening=convening),
             self._measures_context(agent),
             self._mission_brief(agent),
@@ -9170,6 +9171,43 @@ class Fabric:
         if said:
             parts.append("## The all-hands so far\n" + said)
         return "\n\n---\n\n".join(parts)
+
+    def _what_is_held(self, agent: Agent) -> str:
+        """What the team holds and does not: the credentials each member has
+        on this machine, as the system reads them, and what the team's own
+        page says of its accounts and accesses."""
+        from cortiva.core import missions as _ms
+        from cortiva.core import routes as _rt
+
+        parts: list[str] = []
+        try:
+            mine, state = self._missions_for(agent)
+            creds = self._team_holds(mine, state)
+            if creds:
+                parts.append(creds.removeprefix("## What the team holds\n"))
+            for m in mine:
+                note, who, when = _ms.have_note(self.agents_dir, m)
+                section = _rt.held(note) if note else ""
+                if section:
+                    parts.append(
+                        f"From the team's own page (as {who} found it, {when}):\n{section}"
+                    )
+                    break
+        except Exception:
+            logger.debug("could not say what the team holds for %s", agent.id, exc_info=True)
+        return "\n\n".join(parts)
+
+    def _team_holds_context(self, agent: Agent) -> str:
+        holds = self._what_is_held(agent)
+        if not holds:
+            return ""
+        return (
+            "## What your team holds today, and what it does not\n"
+            f"{holds}\n\n"
+            "What this does not say your team holds, it does not hold. Nobody here can "
+            "promise what takes something the team does not hold: it can be asked for, of "
+            "whoever holds it."
+        )
 
     def _standup_finished_context(
         self, agent: Agent, record: dict[str, Any], names: dict[str, str], *, convening: bool
@@ -9345,10 +9383,14 @@ class Fabric:
         # What leaves the room is each person's own call, placed by the system.
         for aid in [*speakers, head]:
             agent = self.agents[aid]
+            # Answered, not deliberated: pondered, the five answers to this
+            # took most of the twenty-three minutes the close ran to
+            # (Mini-2, 3 Dec 2026).
             reply = await self._allhands_say(
                 agent,
                 await self._allhands_context(agent, record, names, convening=aid == head),
                 _ah.TAKE.format(convener=name(head)),
+                quick=True,
             )
             items = []
             for item in _ah.takes(reply):
@@ -10196,7 +10238,13 @@ class Fabric:
             await self._ponder_as(
                 lead,
                 _st.review_prompt(
-                    mission, record, team, finished, self._measures_context(lead), closed
+                    mission,
+                    record,
+                    team,
+                    finished,
+                    self._measures_context(lead),
+                    closed,
+                    self._what_is_held(lead),
                 ),
                 _st.SYSTEM,
             )

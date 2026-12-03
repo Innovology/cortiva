@@ -63,8 +63,10 @@ OPENING = (
     "say which stage the work goes to first and why. Say what has changed since "
     "the last stand-up. Say what waits on someone outside the team, with whom "
     "and for how long. Say nothing that goes beyond what is above; where what "
-    "you said or believed before differs from it, say so. Do not lean on anyone "
-    "listed as not currently working."
+    "you said or believed before differs from it, say so. Promise only what can "
+    "be done with what your team holds (above): a thing that takes an access, an "
+    "account or a yes your team does not hold is yours to ask for, not to "
+    "promise. Do not lean on anyone listed as not currently working."
 )
 
 FLOOR = (
@@ -81,26 +83,37 @@ FLOOR = (
     "what already works, or a better version of what is there, counts. Waiting "
     "is not on the list.\n"
     "ASK: one question or challenge for {convener}, resting on something "
-    "specific above that you can quote. Leave the line out if you have none."
+    "specific above that you can quote. If anyone, {convener} included, has "
+    "promised something that takes what your team does not hold (above), say "
+    "so here. Leave the line out if you have none."
 )
 
 ANSWER = (
     "{speaker} has spoken (above, last). Answer them directly in under 120 "
     "words. Is their NEXT what comes first? If it is, say carry on. If it is "
     "not, say what they do instead and why, from what was found. For anything "
-    "under WAITS: you carry what waits on people outside the team, so say what "
-    "you will do about it today; they do not stop for it. Confirm their "
-    "MEANWHILE, or name a better one they can do with their own hands. Answer "
-    "their ASK if they had one. Where you were wrong, say so."
+    "under WAITS: you carry what waits on people outside the team, so say who "
+    "you will ask and for exactly what; they do not stop for it. Promise "
+    "nothing that takes what your team does not hold (above): you can ask for "
+    "a key or an access, you cannot produce one. Ask nobody to stand in for "
+    "the people the work is for: something the team enters or submits itself "
+    "is not one of them doing it, and proves nothing the system does not "
+    "already read. Confirm their MEANWHILE, or name a better one they can do "
+    "with their own hands. Answer their ASK if they had one. Where you were "
+    "wrong, say so."
 )
 
 CLOSING = (
     "The floor has finished; everything said is above. Close the stand-up in "
     "under 200 words. One line for each person: what they do before the next "
-    "one. Then each thing that waits on someone outside the team: who holds it, "
-    "and what you are doing about it today. Then anything raised that is not "
-    "being done now, and why. Hand no work to anyone listed as not currently "
-    "working, and none that needs what your team does not hold."
+    "one. Where the way to the end (above) shows faults the team found, those "
+    "come first: say who mends which. Then each thing that waits on someone "
+    "outside the team: who holds it, and what you are asking them for today. "
+    "Then anything raised that is not being done now, and why. Hand no work to "
+    "anyone listed as not currently working, and none that needs what your "
+    "team does not hold; take none on yourself that you cannot do with what "
+    "you hold; and none that has the team stand in for the people the work is "
+    "for."
 )
 
 TAKE = (

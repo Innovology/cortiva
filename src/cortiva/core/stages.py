@@ -599,9 +599,16 @@ def review_prompt(
     finished: dict[str, list[str]],
     numbers: str = "",
     said: str = "",
+    holds: str = "",
 ) -> str:
     """The steering ask: what was found, what each member did, what now.
-    ``said`` is how the last stand-up closed, when one was held since."""
+    ``said`` is how the last stand-up closed, when one was held since;
+    ``holds`` is what the team's page says it holds and does not.
+
+    Steering without that page in front of her, a lead told two members to
+    submit the form themselves, promised to set a mail key in a host she had
+    no access to, and said nothing of the six faults her team had found in
+    the hour before (Mini-2, 3 Dec 2026)."""
     did = "\n".join(
         f"- {aid}: " + ("; ".join(f'"{d[:110]}"' for d in finished.get(aid) or []) or "nothing")
         for aid, _name, _role in team
@@ -612,6 +619,11 @@ def review_prompt(
         page(record),
         f"What each member finished since you last looked:\n{did}",
     ]
+    if holds.strip():
+        parts.append(
+            f"What your team holds today, and what it does not:\n{holds.strip()}\n"
+            "What this does not say your team holds, it does not hold."
+        )
     if said.strip():
         parts.append(f"How you closed the last stand-up:\n{said.strip()[:1500]}")
     if numbers.strip():
@@ -637,8 +649,11 @@ def review_prompt(
         "what was found above, with its figures>\n"
         "Give a TELL line only for a member who should change what they are doing, and a "
         "CHECK line only where one is needed. Every TELL is something that member can do "
-        "with what the team holds. For every WAITS line there is an OWN or a TELL beside "
-        "it; a team with nothing to do but wait has not looked hard enough."
+        "with what the team holds: a thing that takes an access, an account or a yes the "
+        "team does not hold goes under WAITS, with who holds it. No TELL has the team "
+        "enter, submit or sign in place of the people the mission depends on. The faults "
+        "found come before anything new. For every WAITS line there is an OWN or a TELL "
+        "beside it; a team with nothing to do but wait has not looked hard enough."
     )
     return "\n\n".join(parts)
 

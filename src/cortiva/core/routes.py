@@ -208,6 +208,20 @@ def missing_headings(note: str) -> tuple[str, ...]:
     return tuple(h for h in HEADINGS if h.lower() not in low)
 
 
+def held(note: str, limit: int = 2500) -> str:
+    """What the page says the team holds and does not: the text under that
+    one heading. Empty when the page has no such heading."""
+    text = note.strip()
+    low = text.lower()
+    start = low.find(HEADINGS[2].lower())
+    if start < 0:
+        return ""
+    later = [low.find(h.lower(), start + 1) for h in HEADINGS[3:]]
+    end = min((i for i in later if i > start), default=len(text))
+    body = text[start:end].rstrip().rstrip("#").rstrip()
+    return body if len(body) <= limit else body[:limit].rstrip() + " […]"
+
+
 def page_digest(note: str, shares: tuple[int, ...] = (500, 1200, 2300, 400, 1300)) -> str:
     """The page cut to fit a question, each of its headings keeping a
     share. Cut from the top alone, a long page loses what the team holds,
