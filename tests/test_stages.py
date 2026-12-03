@@ -24,15 +24,16 @@ def _record() -> dict:
         "lead",
         "The owner reads accounts she can rely on",
         [
-            ("Documents reach the business", False, "count received", "NOT KNOWN", ["all arrive"]),
+            ("Documents reach the business", False, "count", "NOT KNOWN", ["all arrive"], []),
             (
                 "Each is entered and coded",
                 True,
                 "share coded right",
                 "NOT KNOWN",
                 ["codes match the chart", "nothing entered twice"],
+                ["write the coding rules down for the three commonest suppliers"],
             ),
-            ("The bank agrees with the ledger", True, "unreconciled lines", "14 lines", ["rec"]),
+            ("The bank agrees with the ledger", True, "unmatched", "14 lines", ["rec"], []),
         ],
         now=T0,
     )
@@ -69,17 +70,22 @@ def test_each_stage_is_thought_about_alone_and_what_is_not_known_is_said() -> No
     assert "write NOT KNOWN and do not guess" in prompt
     assert "It builds nothing new and enters nothing" in prompt
 
-    ours, read, known, checks = st.parse_stage(
+    assert "OWN: <something your team could do itself" in prompt
+    ours, read, known, checks, own = st.parse_stage(
         "OURS: YES, the ledger is ours\n"
         "READ: share of entries coded to the right account, from the ledger\n"
         "KNOWN: NOT KNOWN\n"
         "CHECK: codes match the chart of accounts\n"
         "CHECK: nothing is entered twice\n"
         "CHECK: nothing is entered twice\n"
+        "OWN: write the coding rules down for the three commonest suppliers\n"
+        "OWN: NONE\n"
     )
     assert ours is True and known == "NOT KNOWN"
     assert read.startswith("share of entries coded")
     assert checks == ["codes match the chart of accounts", "nothing is entered twice"]
+    # What the team can do itself, waiting on nobody, is asked for with the checks.
+    assert own == ["write the coding rules down for the three commonest suppliers"]
 
 
 def test_checks_are_given_to_members_and_each_becomes_work() -> None:
@@ -180,14 +186,22 @@ def test_the_lead_steers_from_what_was_found(tmp_path: Path) -> None:
     assert '- ana: "Chased a supplier for invoices"' in prompt and "- ben: nothing" in prompt
     assert "counts for nothing against what someone found" in prompt
 
+    assert "Whatever waits on someone outside the team is paired" in prompt
+    assert "a team with nothing to do but wait has not looked hard enough" in prompt
     review = st.parse_review(
         "READY: NO\n"
         "FOCUS: stage 3\n"
         "WHY: 14 bank lines are unmatched, so nothing entered before it can be relied on.\n"
         "TELL: ana | Stop chasing invoices and match the 14 bank lines with Ben first.\n"
         "CHECK: ben | 2 | every bank line has a ledger entry on the same date\n"
+        "WAITS: the bank | a statement for the closed savings account\n"
+        "OWN: 3 | match the 14 lines from the transactions the ledger already holds\n"
         "SAY: The books cannot be relied on yet: 14 bank lines are unmatched. We are on it.\n"
     )
+    assert review["waits"] == [("the bank", "a statement for the closed savings account")]
+    assert review["own"] == [
+        (3, "match the 14 lines from the transactions the ledger already holds")
+    ]
     assert review["ready"] is False and review["focus"] == 3
     assert review["tell"] == [
         ("ana", "Stop chasing invoices and match the 14 bank lines with Ben first.")
@@ -198,6 +212,9 @@ def test_the_lead_steers_from_what_was_found(tmp_path: Path) -> None:
     assert after is not None and after["focus"] == 3 and after["ready"] is False
     shown = st.context_block(after, "lead")
     assert "The work goes first to stage 3, The bank agrees with the ledger." in shown
+    # What waits on someone outside is on the page beside what does not.
+    assert "- the bank: a statement for the closed savings account" in shown
+    assert "The team could itself, waiting on nobody: match the 14 lines" in shown
     assert "Say nothing to anyone about this mission that goes beyond" in shown
     assert "Say nothing to anyone" not in st.context_block(after, "ana")
 

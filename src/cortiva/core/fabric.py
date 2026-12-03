@@ -9131,6 +9131,8 @@ class Fabric:
         except Exception:
             logger.debug("all-hands: recall failed for %s", agent.id, exc_info=True)
         blocks = [
+            self._stages_context(agent),
+            self._standup_finished_context(agent, record, names, convening=convening),
             self._measures_context(agent),
             self._mission_brief(agent),
             self._standing_orders_context(agent),
@@ -9159,6 +9161,37 @@ class Fabric:
         if said:
             parts.append("## The all-hands so far\n" + said)
         return "\n\n---\n\n".join(parts)
+
+    def _standup_finished_context(
+        self, agent: Agent, record: dict[str, Any], names: dict[str, str], *, convening: bool
+    ) -> str:
+        """What the system recorded as finished in the last day: the
+        speaker's own, or everyone's for whoever convenes. Said from memory,
+        what was done grows in the telling."""
+        from datetime import UTC, datetime, timedelta
+
+        try:
+            since = (datetime.now(UTC) - timedelta(hours=24)).isoformat()
+            if not convening:
+                done = self._finished_since(agent.id, since)[-8:]
+                listed = "\n".join(f"- {d}" for d in done) or "- nothing on record"
+                return (
+                    "## What the system recorded you finishing since the last stand-up\n" + listed
+                )
+            lines = []
+            for aid in record.get("floor") or []:
+                done = self._finished_since(str(aid), since)
+                last = "; ".join(f'"{d[:80]}"' for d in done[-3:]) or "nothing on record"
+                lines.append(f"- {names.get(str(aid)) or aid}: {len(done)} finished. Last: {last}")
+            if not lines:
+                return ""
+            return (
+                "## What the system recorded each person finishing since the last stand-up\n"
+                + "\n".join(lines)
+            )
+        except Exception:
+            logger.debug("stand-up: no record of finished work", exc_info=True)
+            return ""
 
     async def _allhands_say(
         self, agent: Agent, context: str, prompt: str, *, quick: bool = False
@@ -9393,8 +9426,8 @@ class Fabric:
 
         record = _ah.latest(self.agents_dir)
         running = getattr(self, "_allhands_task", None)
-        at = str(_ah.config(self.agents_dir).get("at") or "")
-        head = f"Held daily at {at} UTC." if at else "Not held on a schedule."
+        at = _ah.held_at(self.agents_dir)
+        head = f"Held daily at {at} UTC." if at else "Stopped: not held until a time is set."
         if running is not None and not running.done():
             head += " One is in progress."
         body = _ah.minutes(record, self._allhands_names()) if record else "None held yet."
@@ -9926,8 +9959,12 @@ class Fabric:
                         and t.status in ("pending", "in_progress")
                     )
                 text = _st.check_text(record, int(st["n"]), int(c["k"]), lead_name)
+                # Known by its number, not its wording: the wording of a
+                # check already held may be an earlier one.
+                held = f"{_st.CHECK_MARK} {st['n']}.{c['k']}:"
                 if any(
-                    (t.description or "") == text and t.status in ("pending", "in_progress")
+                    (t.description or "").startswith(held)
+                    and t.status in ("pending", "in_progress")
                     for t in queue
                 ):
                     continue
@@ -10028,20 +10065,22 @@ class Fabric:
             " → ".join(n[:60] for n in names),
         )
         numbers = self._measures_context(lead)
-        laid: list[tuple[str, bool | None, str, str, list[str]]] = []
+        laid: list[tuple[str, bool | None, str, str, list[str], list[str]]] = []
         for n in range(1, len(names) + 1):
-            ours, read, known, checks = _st.parse_stage(
+            ours, read, known, checks, own = _st.parse_stage(
                 await self._ponder_as(
                     lead, _st.stage_prompt(mission, names, n, have, numbers), _st.SYSTEM
                 )
             )
-            laid.append((names[n - 1], ours, read, known, checks))
+            laid.append((names[n - 1], ours, read, known, checks, own))
             logger.info(
-                "Stages: %s on stage %d (%s): %d check(s) named; believes: %s",
+                "Stages: %s on stage %d (%s): %d check(s) named, %d thing(s) the team "
+                "could itself do; believes: %s",
                 lead.id,
                 n,
                 names[n - 1][:60],
                 len(checks),
+                len(own),
                 known[:120] or "not said",
             )
         record = _st.lay_out(mission, lead.id, end, laid)
@@ -10112,10 +10151,21 @@ class Fabric:
         team = self._mission_team(mission)
         since = str(record.get("reviewed_at") or record.get("at") or "")
         finished = {aid: self._finished_since(aid, since)[-6:] for aid, _, _ in team}
+        closed = ""
+        try:
+            from cortiva.core import allhands as _ah
+
+            last = _ah.latest(self.agents_dir)
+            if str(last.get("ended_at") or "") > since:
+                closed = str(last.get("closing") or "")
+        except Exception:
+            logger.debug("no stand-up to steer from", exc_info=True)
         review = _st.parse_review(
             await self._ponder_as(
                 lead,
-                _st.review_prompt(mission, record, team, finished, self._measures_context(lead)),
+                _st.review_prompt(
+                    mission, record, team, finished, self._measures_context(lead), closed
+                ),
                 _st.SYSTEM,
             )
         )
@@ -10158,6 +10208,15 @@ class Fabric:
                             text[:140],
                         )
                 _st.save(self.agents_dir, records)
+        for who_outside, what in review["waits"]:
+            logger.info("Stages: %s waits on %s for: %s", mid, who_outside[:60], what[:200])
+        for n, text in review["own"]:
+            logger.info(
+                "Stages: %s names what the team can itself do at stage %d: %s",
+                lead.id,
+                n,
+                text[:200],
+            )
         if review["say"]:
             logger.info("Stages: %s on where %s stands: %s", lead.id, mid, review["say"][:300])
 

@@ -1,22 +1,37 @@
-"""The all-hands: the head of the organisation says where things stand, and
-everyone working hears it, thinks about what it means for them, and answers.
+"""The stand-up: once a day, short, everyone working says what they finished,
+what they do next and what is in their way, and whoever leads answers each.
+
+It was built as an all-hands held when someone set a time for it. Nobody
+set one: it was held four times on the day it was written and not again
+in the fortnight after, while a team finished three thousand pieces of
+work with nobody asking, across the room, what each was doing and why
+(Mini-2, 18 Nov to 3 Dec 2026). It is now held every day unless someone
+stops it.
 
 It is run by the fabric as a sequence of steps, each one a piece of one
 agent's own thinking against that agent's own memory, role and state:
 
 1. The convener opens from what the system itself shows.
-2. Each person on the floor, in turn, takes the opening and everything said
-   before them, and comes back with questions, challenges and suggestions.
-   The convener answers each before the next speaks.
-3. The convener reads the room and gives a position.
-4. Each person decides what, if anything, they take away as their own work.
+2. Each person on the floor, in turn, says what they finished, what they
+   do next, what they wait on that they cannot change, and what they can
+   do themselves meanwhile. The convener answers each before the next
+   speaks.
+3. The convener closes: who does what before the next one.
+4. Each person decides what they take away as their own work.
+
+Whatever waits on someone else is paired with something that does not. A
+team that could not set a mail key, open a database or sign in to its own
+site spent its days saying so; all that while it could have written the
+next article or made the front page better, with its own hands, and
+either would have served the same end.
 
 Everything said is written into every participant's memory as it happens.
 Nothing here knows what the organisation does.
 
 Files, under ``<agents_dir>/.allhands/``:
 
-- ``config.json``        when it is held (``{"at": "HH:MM"}``, UTC)
+- ``config.json``        when it is held (``{"at": "HH:MM"}``, UTC); an empty
+  time stops it; with no file it is held at ``DEFAULT_AT``
 - ``<date>.json``        the record of that day's meeting
 - ``<date>.md``          the same, to be read
 """
@@ -34,68 +49,68 @@ logger = logging.getLogger(__name__)
 
 DIR = ".allhands"
 CONFIG = "config.json"
+# Held daily at this time (UTC) unless another is set or it is stopped.
+DEFAULT_AT = "09:00"
 MAX_TAKES = 2
 SAID_CHARS = 2400
 
 OPENING = (
-    "You are opening today's all-hands. Everyone working today will hear this, "
-    "think about what it means for them, and then question and challenge it one "
-    "at a time. In under 300 words, as yourself, in plain prose. Start with the "
-    "number you are held to, exactly as it is stated above, and what the system "
-    "reads for it today; then the driver of it, furthest down, that shows "
-    "nothing: that is where the organisation actually stands. A number has a "
-    "source only when its owner declares an address the system can read it "
-    "from. If anything is listed above as waiting on someone, name the longest "
-    "wait, who it is with and for how many hours. Then what you intend to do "
-    "about it, and the one place "
-    "where you most want the room's ideas. Be honest. Where what you have said "
-    "or believed differs from what the system shows, say so. Do not lean on "
-    "anyone listed as not currently working."
+    "You are opening today's stand-up. It is short. Everyone working today hears "
+    "this; then each says what they finished, what they do next and what is in "
+    "their way, and you answer each. In under 200 words, as yourself, in plain "
+    "prose: where things stand, from what the system shows and from what the "
+    "team found when it looked (above). If a way to the end is laid out above, "
+    "say which stage the work goes to first and why. Say what has changed since "
+    "the last stand-up. Say what waits on someone outside the team, with whom "
+    "and for how long. Say nothing that goes beyond what is above; where what "
+    "you said or believed before differs from it, say so. Do not lean on anyone "
+    "listed as not currently working."
 )
 
 FLOOR = (
-    "{convener} has opened the all-hands, and the colleagues before you have "
-    "spoken (above). First think about what this means for you: your role, what "
-    "you remember, what you hold to be true, what you have promised. Then "
-    "answer in under 250 words, as yourself. A challenge must rest on something "
-    "specific you can point to: a line from what you remember (above), a number "
-    "as the system shows it, or a fact you hold. Quote it. 'In my experience' "
-    "with nothing behind it is not a challenge; if you have nothing specific, "
-    "ask the question you would need answered. Say what you need made clear, "
-    "what you challenge, and at most one suggestion, naming the number it would "
-    "move and how the system would see it move. Do not propose a new form, "
-    "template or checklist where a standing order forbids it. Do not repeat a "
-    "colleague unless you disagree with the answer they were given. If you have "
-    "nothing to add, say so in one line."
+    "{convener} has opened the stand-up, and the colleagues before you have "
+    "spoken (above). Answer as yourself, in under 150 words, on these lines:\n"
+    "DONE: what you finished since the last stand-up. The system's own record "
+    "of it is above; claim nothing past it.\n"
+    "NEXT: the one thing you do next, and what it serves (the stage of the way "
+    "to the end, if one is laid out above).\n"
+    "WAITS: anything you need that you cannot change yourself: what it is, and "
+    "who holds it. NONE if nothing.\n"
+    "MEANWHILE: for each thing under WAITS, something toward the same end that "
+    "you can do yourself, with what your team holds, waiting on nobody. More of "
+    "what already works, or a better version of what is there, counts. Waiting "
+    "is not on the list.\n"
+    "ASK: one question or challenge for {convener}, resting on something "
+    "specific above that you can quote. Leave the line out if you have none."
 )
 
 ANSWER = (
-    "{speaker} has spoken (above, last). Answer them directly in under 200 "
-    "words. Answer any question first. For each challenge or suggestion say "
-    "whether you accept it or decline it, and why. Accepting everything is not "
-    "an answer: the people in this room can carry only so much, so if you "
-    "accept something say what gives way for it, and decline what does not move "
-    "the number you are held to. Where you were wrong, say so. Do not defend a "
-    "position that the facts above do not support."
+    "{speaker} has spoken (above, last). Answer them directly in under 120 "
+    "words. Is their NEXT what comes first? If it is, say carry on. If it is "
+    "not, say what they do instead and why, from what was found. For anything "
+    "under WAITS: you carry what waits on people outside the team, so say what "
+    "you will do about it today; they do not stop for it. Confirm their "
+    "MEANWHILE, or name a better one they can do with their own hands. Answer "
+    "their ASK if they had one. Where you were wrong, say so."
 )
 
 CLOSING = (
-    "The floor has finished; everything said is above. Read the room and give "
-    "your position now, in under 300 words. Choose at most two things to be "
-    "done before the next all-hands. For each: whose idea it was, the number it "
-    "moves, and how the system will see that it moved. Then say plainly what, "
-    "of everything proposed, is not being done now, and why. Then what changed "
-    "in your own view because of what you heard, and who changed it. Do not "
-    "hand work to anyone listed as not currently working."
+    "The floor has finished; everything said is above. Close the stand-up in "
+    "under 200 words. One line for each person: what they do before the next "
+    "one. Then each thing that waits on someone outside the team: who holds it, "
+    "and what you are doing about it today. Then anything raised that is not "
+    "being done now, and why. Hand no work to anyone listed as not currently "
+    "working, and none that needs what your team does not hold."
 )
 
 TAKE = (
-    "The all-hands has ended. {convener}'s closing position is above, with what "
-    "colleagues have already taken on. The call is yours and nobody else's: is "
-    "there work from this meeting that you take on yourself and will do before "
-    "the next one? One piece of work has one owner: do not take what a "
-    "colleague has already taken, even in other words. Reply with one line per "
-    "item, at most two, and nothing else:\n"
+    "The stand-up has ended. {convener}'s close is above, with what colleagues "
+    "have already taken on. The call is yours and nobody else's: what do you "
+    "take on yourself and do before the next one? What you said under NEXT and "
+    "MEANWHILE is yours unless {convener} turned you to something else. One "
+    "piece of work has one owner: do not take what a colleague has already "
+    "taken, even in other words. Reply with one line per item, at most two, and "
+    "nothing else:\n"
     "TAKE: <the task, one line>\n"
     "NONE — nothing of yours comes out of this"
 )
@@ -122,6 +137,13 @@ def _write(path: Path, data: Any) -> None:
 def config(agents_dir: Path) -> dict[str, Any]:
     data = _read(Path(agents_dir) / DIR / CONFIG)
     return data if isinstance(data, dict) else {}
+
+
+def held_at(agents_dir: Path) -> str:
+    """The time of day (UTC) it is held: the time set, ``DEFAULT_AT`` when
+    none was ever set, empty when it was stopped."""
+    cfg = config(agents_dir)
+    return str(cfg.get("at") or "") if "at" in cfg else DEFAULT_AT
 
 
 def schedule(agents_dir: Path, at: str) -> tuple[bool, str]:
@@ -206,9 +228,9 @@ def already_taken(item: str, taken: list[dict[str, Any]]) -> str:
 
 
 def due(agents_dir: Path, now: datetime | None = None) -> bool:
-    """True when a time is set, it has passed today, and today's has not
-    been started."""
-    at = str(config(agents_dir).get("at") or "")
+    """True when it has not been stopped, its time has passed today, and
+    today's has not been started."""
+    at = held_at(agents_dir)
     if not at:
         return False
     now = now or datetime.now(UTC)
@@ -272,7 +294,7 @@ def transcript(record: dict[str, Any], names: dict[str, str]) -> str:
 def minutes(record: dict[str, Any], names: dict[str, str]) -> str:
     floor = ", ".join(names.get(a) or a for a in record.get("floor") or [])
     return (
-        f"# All-hands, {record.get('day')}\n\n"
+        f"# Stand-up, {record.get('day')}\n\n"
         f"Opened by {names.get(str(record.get('convener'))) or record.get('convener')}. "
         f"On the floor, in speaking order: {floor or 'nobody'}.\n\n"
         + transcript(record, names)

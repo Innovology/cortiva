@@ -34,8 +34,18 @@ def test_one_piece_of_work_has_one_owner() -> None:
     assert ah.already_taken("Write to the three largest customers", taken) == ""
 
 
-def test_it_is_due_once_its_time_has_passed_and_only_once_a_day(tmp_path: Path) -> None:
-    assert ah.due(tmp_path) is False  # no time set
+def test_it_is_due_once_its_time_has_passed_and_only_once_a_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ah, "DEFAULT_AT", "09:00")
+    # Nobody has to switch it on: with no time set it is held every day.
+    before = datetime(2026, 3, 2, 8, 59, tzinfo=UTC)
+    after = datetime(2026, 3, 2, 9, 1, tzinfo=UTC)
+    assert ah.held_at(tmp_path) == ah.DEFAULT_AT == "09:00"
+    assert ah.due(tmp_path, before) is False and ah.due(tmp_path, after) is True
+    # It can be stopped, and started again at another time.
+    assert ah.schedule(tmp_path, "")[0] and ah.held_at(tmp_path) == ""
+    assert ah.due(tmp_path, after) is False
     assert ah.schedule(tmp_path, "9am")[0] is False
     assert ah.schedule(tmp_path, "09:30")[0]
     early = datetime(2026, 3, 2, 9, 0, tzinfo=UTC)
@@ -69,7 +79,7 @@ async def test_each_person_thinks_from_their_own_and_hears_those_before(tmp_path
         r = await _Model().think(agent_id, context, prompt, **kw)
         if prompt.startswith("You are opening"):
             r.content = "OPENING: we are behind on orders."
-        elif "has opened the all-hands" in prompt:
+        elif "has opened the stand-up" in prompt:
             r.content = f"CHALLENGE-FROM-{agent_id}"
         elif "has spoken" in prompt:
             r.content = "ANSWER: accepted."
@@ -98,11 +108,16 @@ async def test_each_person_thinks_from_their_own_and_hears_those_before(tmp_path
     assert [t["said"] for t in record["turns"]] == [f"CHALLENGE-FROM-{a}" for a in speakers]
     assert all(t["answer"] == "ANSWER: accepted." for t in record["turns"])
 
-    floor_calls = {c[0]: c for c in calls if "has opened the all-hands" in c[2]}
+    floor_calls = {c[0]: c for c in calls if "has opened the stand-up" in c[2]}
     first, second = speakers
     # Each thinks from their own role, with deliberation and room to answer.
     for aid in speakers:
         assert f"ROLE-OF-{aid}" in floor_calls[aid][1]
+        # What they finished is put in front of them from the system's record.
+        assert (
+            "What the system recorded you finishing since the last stand-up"
+            in (floor_calls[aid][1])
+        )
         assert "ROLE-OF-head" not in floor_calls[aid][1]
         assert floor_calls[aid][3]["metadata"]["quick"] is False
         assert floor_calls[aid][3]["max_tokens"] > 4096
@@ -140,7 +155,7 @@ async def test_someone_who_says_nothing_gets_no_answer_and_the_meeting_goes_on(
     async def _think(agent_id, context, prompt, **kw):
         asked.append(prompt[:20])
         r = await _Model().think(agent_id, context, prompt, **kw)
-        r.content = "" if "has opened the all-hands" in prompt else "Something said."
+        r.content = "" if "has opened the stand-up" in prompt else "Something said."
         return r
 
     model.think = _think
@@ -173,3 +188,15 @@ def test_the_system_states_each_persons_number_and_whether_it_feeds_the_heads(
     cal = f._allhands_number(SimpleNamespace(id="cal"), "head", names)
     assert "feeds no number that Hana (Head) is held to" in cal
     assert "declared none" in f._allhands_number(SimpleNamespace(id="dee"), "head", names)
+
+
+def test_the_stand_up_pairs_what_waits_with_what_does_not() -> None:
+    floor = ah.FLOOR.format(convener="Hana")
+    for line in ("DONE:", "NEXT:", "WAITS:", "MEANWHILE:", "ASK:"):
+        assert line in floor
+    assert "claim nothing past it" in floor
+    assert "Waiting is not on the list" in floor
+    # Whoever leads carries what waits on people outside; nobody stops for it.
+    assert "they do not stop for it" in ah.ANSWER
+    assert "what you are doing about it today" in ah.CLOSING
+    assert "none that needs what your team does not hold" in ah.CLOSING

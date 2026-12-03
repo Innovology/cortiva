@@ -504,7 +504,9 @@ def bold_text(idea: str, end: str) -> str:
     served = f" for the same end ({end})" if end else " for the same end"
     return (
         f"{BOLD_MARK}{served}: {idea} Put it to whoever can say yes, with what it would "
-        "take and what it would get; start it yourself if it needs nobody's yes."
+        "take and what it would get; start it yourself if it needs nobody's yes. If it "
+        "waits on a yes, you do not: name one thing toward the same end that your team can "
+        "do itself, with what it holds, and do that meanwhile."
     )
 
 

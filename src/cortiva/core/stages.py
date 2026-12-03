@@ -64,6 +64,7 @@ MIN_STAGES = 3
 MAX_STAGES = 7
 MAX_CHECKS = 5
 MAX_FIXES = 3
+MAX_OWN = 3
 # The lead looks again this long after the last look, sooner when the
 # team has found something new.
 REVIEW_EVERY_H = 24.0
@@ -74,6 +75,13 @@ ORDERS = {
     "not-in-order": "not in order",
     "could-not-tell": "could not tell",
 }
+
+PAIRED = (
+    "Whatever waits on someone outside the team is paired with something that does not: "
+    "for each thing only they can do, there is something toward the same end the team "
+    "can do itself, with what it holds. More of what already works, or a better version "
+    "of what is there, counts."
+)
 
 PRINCIPLE = (
     "What is already there is put in order before more is brought to it: whatever "
@@ -216,7 +224,10 @@ def stage_prompt(
         "CHECK: <one ordinary thing a seasoned person in this kind of work would check is "
         "in order at this stage>\n"
         "CHECK: <another>\n"
-        f"Give up to {MAX_CHECKS} CHECK lines, the plain and dull ones first: the things "
+        "OWN: <something your team could do itself, with what it holds and waiting on "
+        "nobody, that would make this stage do better: more of what already works there, "
+        "or a better version of what is there>\n"
+        f"Give up to {MAX_OWN} OWN lines, and up to {MAX_CHECKS} CHECK lines, the plain and dull ones first: the things "
         "anyone experienced looks at before doing anything clever. A check looks at what "
         "already exists, the way the people it is for meet it. It builds nothing new and "
         "enters nothing: no trial entry, and nothing made by the team to stand in for the "
@@ -226,11 +237,13 @@ def stage_prompt(
     return "\n\n".join(parts)
 
 
-def parse_stage(answer: str) -> tuple[bool | None, str, str, list[str]]:
-    """(ours, how it is read, what is known, the checks)."""
+def parse_stage(answer: str) -> tuple[bool | None, str, str, list[str], list[str]]:
+    """(ours, how it is read, what is known, the checks, what the team could
+    itself do to make the stage do better)."""
     ours: bool | None = None
     read = known = ""
     checks: list[str] = []
+    own: list[str] = []
     for key, said in _lines(answer):
         if key == "OURS" and ours is None:
             word = (said.upper().lstrip("<").split() or [""])[0].strip(".,;:")
@@ -243,7 +256,10 @@ def parse_stage(answer: str) -> tuple[bool | None, str, str, list[str]]:
             check = re.sub(r"^\d+[.)]\s*", "", said)[:240]
             if check.lower() not in {c.lower() for c in checks}:
                 checks.append(check)
-    return ours, read, known, checks[:MAX_CHECKS]
+        elif key == "OWN" and len(said) >= 8 and not said.upper().startswith("NONE"):
+            if said[:240].lower() not in {o.lower() for o in own}:
+                own.append(said[:240])
+    return ours, read, known, checks[:MAX_CHECKS], own[:MAX_OWN]
 
 
 # ----------------------------------------------------------------------
@@ -309,12 +325,12 @@ def lay_out(
     mission: dict[str, Any],
     lead: str,
     end: str,
-    stages: list[tuple[str, bool | None, str, str, list[str]]],
+    stages: list[tuple[str, bool | None, str, str, list[str], list[str]]],
     *,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """The record, from the lead's answers: (name, ours, read, known, checks)
-    for each stage in order."""
+    """The record, from the lead's answers: (name, ours, read, known, checks,
+    what the team could itself do) for each stage in order."""
     return {
         "mission_id": str(mission["mission_id"]),
         "title": str(mission.get("title") or ""),
@@ -328,13 +344,15 @@ def lay_out(
                 "ours": ours,
                 "read": read,
                 "known": known,
+                "own": list(own),
                 "checks": [
                     {"k": k, "check": check, "who": "", "order": "", "found": "", "fixes": []}
                     for k, check in enumerate(checks, 1)
                 ],
             }
-            for n, (name, ours, read, known, checks) in enumerate(stages, 1)
+            for n, (name, ours, read, known, checks, own) in enumerate(stages, 1)
         ],
+        "waits": [],
         "ready": False,
         "focus": 0,
         "why": "",
@@ -404,7 +422,8 @@ def check_text(record: dict[str, Any], n: int, k: int, lead_name: str = "") -> s
         '--order <in-order|not-in-order|could-not-tell> --found "<what you saw, with '
         'figures, and where each is from>" --fix "<what should be put right, the costliest '
         'fault first; a semicolon between each>"`. Write only what you saw. Leave out '
-        "--fix where nothing needs putting right."
+        "--fix where nothing needs putting right. For a fault only someone outside the "
+        "team can mend, name beside it one thing the team can do itself toward the same end."
     )
 
 
@@ -415,8 +434,9 @@ def fix_text(record: dict[str, Any], n: int, k: int, fix: str) -> str:
     return (
         f"{FIX_MARK} {n}.{k}: {fix}. You found this at stage {n} ({stage.get('name')}) of "
         f"'{record.get('title')}' when you checked \"{str(check.get('check'))[:160]}\". "
-        "Put it right on the real thing. What needs someone else's yes, put to them with what it takes and "
-        "go on with the rest. When it is done, look again the way you looked before and "
+        "Put it right on the real thing. What needs someone else's yes, put to them with "
+        "what it takes; it waits on them and you do not, so do meanwhile what your team "
+        "can do itself toward the same end. When it is done, look again the way you looked before and "
         f"record what now reads differently: `cortiva stage found --mission "
         f"{record.get('mission_id')} --stage {n} --check {k} --order <in-order|"
         'not-in-order> --found "<what you see now>"`.'
@@ -532,6 +552,9 @@ def page(record: dict[str, Any], *, for_member: str = "") -> str:
                     f"   - {st['n']}.{c['k']} {c['check']} — not looked at yet ({who}{again})"
                     + mine
                 )
+        own = [str(o) for o in st.get("own") or []]
+        if own:
+            lines.append("   The team could itself, waiting on nobody: " + "; ".join(own))
     if record.get("reviewed_at"):
         focus = stage_of(record, int(record.get("focus") or 0))
         ready = (
@@ -544,6 +567,13 @@ def page(record: dict[str, Any], *, for_member: str = "") -> str:
             f"As {lead} last steered ({_when(str(record['reviewed_at']))}): {ready}."
             + (f" The work goes first to stage {focus['n']}, {focus['name']}." if focus else "")
             + (f" {record.get('why')}" if record.get("why") else ""),
+        ]
+    waits = [w for w in record.get("waits") or [] if isinstance(w, dict)]
+    if waits:
+        lines += [
+            "",
+            "Waiting on people outside the team (the lead carries these; nobody stops for them):",
+            *[f"- {w.get('who')}: {w.get('what')}" for w in waits[:6]],
         ]
     later = [str(x) for x in record.get("later") or []]
     if later and not record.get("ready"):
@@ -568,8 +598,10 @@ def review_prompt(
     team: list[tuple[str, str, str]],
     finished: dict[str, list[str]],
     numbers: str = "",
+    said: str = "",
 ) -> str:
-    """The steering ask: what was found, what each member did, what now."""
+    """The steering ask: what was found, what each member did, what now.
+    ``said`` is how the last stand-up closed, when one was held since."""
     did = "\n".join(
         f"- {aid}: " + ("; ".join(f'"{d[:110]}"' for d in finished.get(aid) or []) or "nothing")
         for aid, _name, _role in team
@@ -580,6 +612,8 @@ def review_prompt(
         page(record),
         f"What each member finished since you last looked:\n{did}",
     ]
+    if said.strip():
+        parts.append(f"How you closed the last stand-up:\n{said.strip()[:1500]}")
     if numbers.strip():
         parts.append(f"What the system reads today:\n{numbers.strip()}")
     parts.append(
@@ -587,7 +621,7 @@ def review_prompt(
         "what was found costs most. A stage that waits on someone outside the team does not "
         "hold up the others. A member working on something else is turned to it. A member "
         "who is on it and moving is left alone. What you believed about a stage counts for "
-        "nothing against what someone found when they looked.\n"
+        f"nothing against what someone found when they looked. {PAIRED}\n"
         "Answer on these lines and nothing else:\n"
         "READY: <YES if everything your business owns on this way is in good enough order "
         "that more brought to it would not be lost; otherwise NO>\n"
@@ -596,10 +630,15 @@ def review_prompt(
         "TELL: <member> | <what they do next and why it comes first, in a sentence or two>\n"
         "CHECK: <member> | <stage number> | <a check not yet made, or worth making again "
         "now that something has changed>\n"
+        "WAITS: <who outside the team> | <what only they can do>\n"
+        "OWN: <stage number> | <something the team can do itself, waiting on nobody, that "
+        "makes that stage do better>\n"
         "SAY: <where the mission stands, in two sentences, for the person who set it: only "
         "what was found above, with its figures>\n"
         "Give a TELL line only for a member who should change what they are doing, and a "
-        "CHECK line only where one is needed."
+        "CHECK line only where one is needed. Every TELL is something that member can do "
+        "with what the team holds. For every WAITS line there is an OWN or a TELL beside "
+        "it; a team with nothing to do but wait has not looked hard enough."
     )
     return "\n\n".join(parts)
 
@@ -611,6 +650,8 @@ def parse_review(answer: str) -> dict[str, Any]:
         "why": "",
         "tell": [],
         "check": [],
+        "waits": [],
+        "own": [],
         "say": "",
     }
     for key, said in _lines(answer):
@@ -629,6 +670,15 @@ def parse_review(answer: str) -> dict[str, Any]:
             who = who.strip().strip("<>").split("(")[0].strip()
             if who and len(text.strip()) >= 12:
                 out["tell"].append((who, " ".join(text.split())[:500]))
+        elif key == "WAITS" and not said.upper().startswith("NONE"):
+            who, _, what = said.partition("|")
+            if who.strip() and len(what.strip()) >= 8:
+                out["waits"].append((who.strip().strip("<>")[:80], " ".join(what.split())[:300]))
+        elif key == "OWN" and not said.upper().startswith("NONE"):
+            ref, _, text = said.partition("|")
+            m = re.search(r"\d+", ref)
+            if m and len(text.strip()) >= 8:
+                out["own"].append((int(m.group(0)), " ".join(text.split())[:240]))
         elif key == "CHECK":
             bits = [b.strip() for b in said.split("|")]
             if len(bits) >= 3:
@@ -650,6 +700,15 @@ def record_review(
         record["ready"] = bool(review["ready"])
     if review.get("focus") and stage_of(record, int(review["focus"])) is not None:
         record["focus"] = int(review["focus"])
+    record["waits"] = [{"who": w, "what": t} for w, t in review.get("waits") or []]
+    for n, text in review.get("own") or []:
+        stage = stage_of(record, int(n))
+        if stage is None:
+            continue
+        own: list[str] = stage.setdefault("own", [])
+        if text.lower() not in {o.lower() for o in own}:
+            own.append(text)
+            del own[:-5]
     record["why"] = str(review.get("why") or record.get("why") or "")
     record["say"] = str(review.get("say") or record.get("say") or "")
     record["reviewed_at"] = _now(now).isoformat()
