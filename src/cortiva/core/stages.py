@@ -106,6 +106,16 @@ PRINCIPLE = (
     "arrives at a stage that is not in order is lost there."
 )
 
+# A lead wrote down, for the stage where people find the business, exactly
+# where arrivals could be counted, and believed the count NOT KNOWN. None of
+# the twenty checks she then named took the count; a day of checks and
+# mending went by without anyone reading who had come (Mini-2, 3 Dec 2026).
+READING = (
+    "The first CHECK of a stage takes the reading named under READ: how much reaches "
+    "this stage today, of what kind and from where. What nobody has counted, nobody "
+    "can tell is better."
+)
+
 FINISH = (
     "What one of you has finished and another has yet to say yes to is nearer the end "
     "than anything not yet started: it comes first."
@@ -251,7 +261,7 @@ def stage_prompt(
         "nobody, that would make this stage do better: more of what already works there, "
         "or a better version of what is there>\n"
         f"Give up to {MAX_OWN} OWN lines, and up to {MAX_CHECKS} CHECK lines, the plain and dull ones first: the things "
-        "anyone experienced looks at before doing anything clever. A check looks at what "
+        f"anyone experienced looks at before doing anything clever. {READING} A check looks at what "
         "already exists, the way the people it is for meet it. It builds nothing new and "
         "enters nothing: no trial entry, and nothing made by the team to stand in for the "
         "people the stage is about. Name only checks a member of your team could make "
@@ -789,7 +799,9 @@ def review_prompt(
         "enter, submit or sign in place of the people the mission depends on. The faults "
         "found come before anything new. For every WAITS line there is an OWN or a TELL "
         "beside it; a team with nothing to do but wait has not looked hard enough. An OWN "
-        "with nobody's name on it is done by nobody."
+        "with nobody's name on it is done by nobody. A stage whose reading nobody has "
+        "yet taken gets a CHECK that takes it: how much reaches that stage today, of "
+        "what kind and from where."
     )
     return "\n\n".join(parts)
 
