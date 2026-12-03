@@ -1026,6 +1026,9 @@ class Fabric:
         floor_ctx = self._factory_context(agent)
         if floor_ctx:
             context = context + "\n\n---\n\n" + floor_ctx
+        known_ctx = self._known_work_context(agent)
+        if known_ctx:
+            context = context + "\n\n---\n\n" + known_ctx
 
         # The org head's periodic consultation with the owner — pull the
         # leadership's strategy/roadmap material, put it in front of the
@@ -2214,6 +2217,9 @@ class Fabric:
         floor_ctx = self._factory_context(agent)
         if floor_ctx:
             context = context + "\n\n---\n\n" + floor_ctx
+        known_ctx = self._known_work_context(agent)
+        if known_ctx:
+            context = context + "\n\n---\n\n" + known_ctx
 
         # Plugin-contributed per-task context (e.g. Myelin: inhibition
         # checks, outcome forecasts, emotional conditioning, matched
@@ -4410,6 +4416,32 @@ class Fabric:
         known = await self._know_how_for(agent, task)
         if known:
             ctx = {**ctx, "prompt": ctx["prompt"] + "\n\n" + known}
+        from cortiva.core import watcher as _wa
+
+        # The procedure for this kind of work, with whether it has held.
+        try:
+            proc = await asyncio.wait_for(
+                _wa.match(
+                    agent.directory,
+                    str(task.description),
+                    _task_key(task.description),
+                    self._watcher_ask(agent),
+                ),
+                timeout=30.0,
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("watcher match failed for %s", agent.id, exc_info=True)
+            proc = None
+        if proc is not None:
+            ctx = {
+                **ctx,
+                "prompt": ctx["prompt"] + "\n\n" + _wa.block(proc, _task_key(task.description)),
+            }
+            logger.info(
+                "Watcher: %s starts from its procedure for: %s", agent.id, proc["kind"][:80]
+            )
+        # Every step the session takes, as it takes it, for the watcher.
+        trail: list[str] = []
 
         async def _drive(resume: str | None, prompt: str = "") -> tuple[str, str, int, bool]:
             """Run one Slot-A session. Returns (final_text, session_id, tools, is_error)."""
@@ -4428,6 +4460,7 @@ class Fabric:
                         sid = ev.session_id
                     if ev.checkpoint is Checkpoint.TOOL or ev.checkpoint is Checkpoint.DESTRUCTIVE:
                         tools += 1
+                        trail.append(_wa.step_line(ev.tool_name, ev.tool_input))
                         if ev.checkpoint is Checkpoint.DESTRUCTIVE:
                             logger.info(
                                 "Agent %s session: destructive step %s",
@@ -4496,6 +4529,7 @@ class Fabric:
         # is asked for how it got there and what went wrong on the way.
         # Asked to do this unprompted at the end of its work, a session
         # almost never did (one note in 39 sessions, Mini-2 2026-11-17).
+        steps_taken = trail[-_wa.MAX_STEPS_SEEN :]
         if self._wants_debrief(tools, sid, ctx["env"]):
             try:
                 await asyncio.wait_for(
@@ -4512,6 +4546,7 @@ class Fabric:
             session_id=sid,
             tools_used=tools,
             critique=critique,
+            meta={"trail": steps_taken},
         )
 
     async def _slot_b_critique(
@@ -4608,6 +4643,16 @@ class Fabric:
                     )
                 except Exception:
                     logger.debug("memory store failed for reaped session", exc_info=True)
+                self._tell_watcher(
+                    agent,
+                    "did",
+                    task_key=_task_key(task.description),
+                    desc=task.description[:600],
+                    said=task.outcome[:500],
+                    critique=(r.critique or "")[:300],
+                    trail=list((r.meta or {}).get("trail") or []),
+                    notes=self._watch_notes().pop((agent.id, r.task_id), []),
+                )
                 logger.info(
                     "Agent %s dev session done (%d tools): %s%s",
                     agent.id,
@@ -4618,6 +4663,13 @@ class Fabric:
             else:
                 task.status = "exception"
                 task.error = r.error[:200]
+                self._watch_notes().pop((agent.id, r.task_id), None)
+                self._tell_watcher(
+                    agent,
+                    "failed",
+                    task_key=_task_key(task.description),
+                    why=r.error[:200],
+                )
                 if found is not None:
                     agent.task_queue.exceptions.append(task)
                     agent.tasks_escalated_today += 1
@@ -8572,6 +8624,12 @@ class Fabric:
                 logger.info(
                     "GitHub waits on %s: %s ticked and still owed, reopened", agent.id, w["key"]
                 )
+                self._tell_watcher(
+                    agent,
+                    "back",
+                    task_key=key,
+                    why="it was ticked done and GitHub still shows it owed",
+                )
             else:
                 hours = _lg.hours_since(str(w.get("since") or "")) or 0.0
                 verb = "NOW" if hours * 3600.0 >= self._GITHUB_HEAD_AFTER_S else "ADD"
@@ -9568,6 +9626,124 @@ class Fabric:
 
         self._picture_task = asyncio.create_task(_run())
 
+    def _watch_notes(self) -> dict[tuple[str, str], list[dict[str, str]]]:
+        """What sessions in flight have written down about how, by session."""
+        notes: dict[tuple[str, str], list[dict[str, str]]] | None = getattr(
+            self, "_watch_notes_by", None
+        )
+        if notes is None:
+            notes = {}
+            self._watch_notes_by = notes
+        return notes
+
+    def _tell_watcher(self, agent: Agent, kind: str, **fields: Any) -> None:
+        """Tell the member's watcher something happened. Never in the way."""
+        from cortiva.core import watcher as _wa
+
+        directory = getattr(agent, "directory", None)
+        if directory is None:
+            return
+        try:
+            _wa.saw(directory, kind, **fields)
+        except Exception:
+            logger.debug("could not tell the watcher for %s", agent.id, exc_info=True)
+
+    def _watcher_ask(self, agent: Agent) -> Any:
+        """One small question to the watcher's model: its own small model
+        where one is set, else a quick answer from the agent's own."""
+        from cortiva.core import watcher as _wa
+
+        cfg = _wa.config()
+        if cfg:
+            return _wa.http_ask(cfg)
+
+        async def ask(prompt: str) -> str:
+            response = await self.consciousness.think(
+                agent_id=agent.id,
+                context="",
+                prompt=prompt,
+                priority=Priority.LOW,
+                metadata={"call_type": "watcher", "quick": True},
+            )
+            return str(getattr(response, "content", "") or "")
+
+        return ask
+
+    def _known_work_context(self, agent: Agent) -> str:
+        from cortiva.core import watcher as _wa
+
+        try:
+            return _wa.mind_block(agent.directory)
+        except Exception:
+            logger.debug("known-work context failed for %s", agent.id, exc_info=True)
+            return ""
+
+    def _kick_watcher(self) -> None:
+        """Let each member's watcher think about what it has seen: is this
+        a kind of work that comes again, how is it done, did it stay done.
+        Never in the member's way: it runs beside the work, a little at a
+        time."""
+        from cortiva.core import watcher as _wa
+
+        running = getattr(self, "_watcher_task", None)
+        if running is not None and not running.done():
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_watcher_at", 0.0) < 30.0:
+            return
+        self._watcher_at = now
+        agents = list(self.agents.values())
+
+        async def _run() -> None:
+            for agent in agents:
+                changed = False
+                try:
+                    for h in _wa.settle(agent.directory):
+                        changed = True
+                        logger.info("Watcher: %s — stayed done: %s", agent.id, h["kind"][:80])
+                        try:
+                            await self.memory.store(
+                                agent_id=agent.id,
+                                content=f"My way of doing this held: {h['kind']}",
+                                tags=["procedure", "watcher"],
+                                importance=7.5,
+                                metadata={
+                                    "procedure_used": h.get("steps") or h["kind"],
+                                    "task_pattern": h["kind"],
+                                    "outcome": "success",
+                                    "domain": "procedure",
+                                    "source": "watcher",
+                                },
+                            )
+                        except Exception:
+                            logger.debug("watcher memory store failed", exc_info=True)
+                    if not _wa.waiting(agent.directory):
+                        if changed:
+                            _wa.write_markdown(agent.directory)
+                        continue
+                    for h in await _wa.think(agent.directory, self._watcher_ask(agent)):
+                        changed = True
+                        if h["what"] == "new":
+                            logger.info("Watcher: %s — a new procedure: %s", agent.id, h["kind"])
+                        elif h["what"] == "again":
+                            logger.info("Watcher: %s — done again: %s", agent.id, h["kind"][:80])
+                        elif h["what"] == "back":
+                            logger.info(
+                                "Watcher: %s — came back: %s (%s)",
+                                agent.id,
+                                h["kind"][:80],
+                                str(h.get("why"))[:160],
+                            )
+                        else:
+                            logger.info("Watcher: %s — a one-off: %s", agent.id, h["kind"][:80])
+                    if changed:
+                        _wa.write_markdown(agent.directory)
+                except Exception as exc:  # noqa: BLE001
+                    # Left unread, so it is thought about again next time.
+                    logger.warning("Watcher: could not think for %s: %s", agent.id, exc)
+
+        self._watcher_task = asyncio.create_task(_run())
+
     def _kick_measure_probe(self) -> None:
         """Read every declared number if a read is due and none is running.
         Network calls, so off the loop; the heartbeat never waits."""
@@ -10047,6 +10223,10 @@ class Fabric:
             importance=self._SESSION_NOTE_KINDS[kind],
             metadata={"task_id": who[1], "source": "work_session", "task": task_desc[:300]},
         )
+        if how:
+            self._watch_notes().setdefault(who, []).append(
+                {"kind": kind, "text": str(text or "")[:2500]}
+            )
         logger.info("Memory: %s session noted a %s", who[0], kind)
         return {"ok": True, "id": getattr(rec, "id", "")}
 
@@ -13165,6 +13345,9 @@ class Fabric:
         floor_ctx = self._factory_context(agent)
         if floor_ctx:
             context = context + "\n\n---\n\n" + floor_ctx
+        known_ctx = self._known_work_context(agent)
+        if known_ctx:
+            context = context + "\n\n---\n\n" + known_ctx
 
         # A due founder brief keeps confronting the org head on reassess too —
         # it self-resolves only when the brief is actually sent.
@@ -13345,6 +13528,7 @@ class Fabric:
         self._kick_mission_probe()
         self._kick_measure_probe()
         self._kick_picture_collect()
+        self._kick_watcher()
         self._kick_allhands()
 
         # Process scheduled actions
