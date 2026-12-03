@@ -366,6 +366,16 @@ def test_a_finding_is_recorded_its_faults_become_work_and_the_next_check_follows
     kept = st.of(tmp_path, "m-1")
     assert kept is not None and st.counts(kept) == (5, 1, 1)
 
+    # A check already recorded is not made again, whatever the queue still holds;
+    # one not yet made, or asked for again by the lead, is.
+    made, not_made = first, fab.agents["ana"].task_queue.tasks[1]
+    assert fab._check_already_recorded(fab.agents["ana"], made) is True
+    assert fab._check_already_recorded(fab.agents["ana"], not_made) is False
+    records = st.load(tmp_path)
+    st.add_check(records["m-1"], 2, "codes match the chart of accounts", "ana")
+    st.save(tmp_path, records)
+    assert fab._check_already_recorded(fab.agents["ana"], made) is False
+
     bad = asyncio.run(
         fab._ipc_stage_found(token="t", stage=2, check=1, order="in-order", found="ok")
     )

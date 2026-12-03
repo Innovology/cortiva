@@ -1668,6 +1668,15 @@ class Fabric:
 
     async def _execute_task(self, agent: Agent, task: Task, messages: list[Any]) -> None:
         """Execute a single task via routine or consciousness."""
+        # A check already made and recorded is not made again. A fabric
+        # restarted while a session was still open handed one member the
+        # same check ten minutes after they had recorded it (Mini-2,
+        # 3 Dec 2026).
+        if self._check_already_recorded(agent, task):
+            task.status = "done"
+            task.outcome = "already recorded on the way to the end"
+            logger.info("Stages: %s has already recorded: %s", agent.id, task.description[:60])
+            return
         # Check execution policy before starting
         policy_result = self.policy_manager.check_action(agent.id, task.description)
         if policy_result.denied:
@@ -9929,6 +9938,29 @@ class Fabric:
         except Exception:
             logger.debug("could not keep an idea for later", exc_info=True)
             return False
+
+    def _check_already_recorded(self, agent: Agent, task: Task) -> bool:
+        """Whether a task is a check that has been made and recorded since
+        it was given, and has not been asked for again."""
+        import re as _re
+
+        from cortiva.core import stages as _st
+
+        desc = task.description or ""
+        if not desc.startswith(_st.CHECK_MARK):
+            return False
+        m = _re.match(rf"{_re.escape(_st.CHECK_MARK)} (\d+)\.(\d+):", desc)
+        if m is None:
+            return False
+        try:
+            got = self._stages_record_for(agent)
+        except Exception:
+            logger.debug("could not read the way to the end for %s", agent.id, exc_info=True)
+            return False
+        if got is None:
+            return False
+        check = _st.check_of(got[1], int(m.group(1)), int(m.group(2)))
+        return bool(check and check.get("order") and not check.get("again"))
 
     def _lead_name(self, lead: Agent, team: list[tuple[str, str, str]]) -> str:
         return next((name for aid, name, _ in team if aid == lead.id and name), lead.id)
