@@ -1029,6 +1029,9 @@ class Fabric:
         known_ctx = self._known_work_context(agent)
         if known_ctx:
             context = context + "\n\n---\n\n" + known_ctx
+        stages_ctx = self._stages_context(agent)
+        if stages_ctx:
+            context = context + "\n\n---\n\n" + stages_ctx
 
         # The org head's periodic consultation with the owner — pull the
         # leadership's strategy/roadmap material, put it in front of the
@@ -2220,6 +2223,9 @@ class Fabric:
         known_ctx = self._known_work_context(agent)
         if known_ctx:
             context = context + "\n\n---\n\n" + known_ctx
+        stages_ctx = self._stages_context(agent)
+        if stages_ctx:
+            context = context + "\n\n---\n\n" + stages_ctx
 
         # Plugin-contributed per-task context (e.g. Myelin: inhibition
         # checks, outcome forecasts, emotional conditioning, matched
@@ -4318,6 +4324,11 @@ class Fabric:
 
             if _im.config():
                 prompt += "\n\n" + _im.guide(by=agent.directory.name)
+            way = self._stages_context(agent)
+            if way:
+                from cortiva.core import stages as _st
+
+                prompt += "\n\n" + way + "\n\n" + _st.guide()
             proving = self._mission_team_guide(agent)
             if proving:
                 prompt += "\n\n" + proving
@@ -5325,6 +5336,9 @@ class Fabric:
                 _rt.SEE_MARK,
                 "Look behind the number",
                 "Clean what is counted",
+                "Check what is already there",
+                "Put in order",
+                "Steering",
             )
         ):
             return False
@@ -9760,6 +9774,474 @@ class Fabric:
 
         self._watcher_task = asyncio.create_task(_run())
 
+    # ------------------------------------------------------------------
+    # The way to a mission's end (see cortiva.core.stages)
+    # ------------------------------------------------------------------
+
+    _STAGES_TRY_EVERY_S = 6 * 3600.0
+    # Checks a member holds at once: enough to keep going, not a pile.
+    _CHECKS_AT_ONCE = 2
+
+    def _mission_lead(self, mission: dict[str, Any]) -> Agent | None:
+        """Whoever leads a mission: the member it names as owner, otherwise
+        the head of the organisation when they are on its team."""
+        for aid in (str(t).lower() for t in mission.get("team") or []):
+            agent = self.agents.get(aid)
+            if agent is not None and self._owns_mission_register(agent, mission):
+                return agent
+        return None
+
+    def _mission_team(self, mission: dict[str, Any]) -> list[tuple[str, str, str]]:
+        """(id, first name, role) for each member of a mission's team here."""
+        try:
+            cards = {str(c.get("id") or "").lower(): c for c in self._load_directory_cards()}
+        except Exception:
+            cards = {}
+        out: list[tuple[str, str, str]] = []
+        for aid in (str(t).lower() for t in mission.get("team") or []):
+            if aid not in self.agents:
+                continue
+            card = cards.get(aid) or {}
+            name = str(card.get("first") or card.get("name") or "").strip()
+            out.append((aid, name, str(card.get("role") or "").strip()))
+        return out
+
+    @staticmethod
+    def _member_named(said: str, team: list[tuple[str, str, str]]) -> str:
+        """A member's id from how a lead wrote them: id, name or role."""
+        want = " ".join(str(said or "").lower().replace("*", " ").split()).strip(" .,:;")
+        if not want:
+            return ""
+        for aid, name, _role in team:
+            first = (name.lower().split() or [""])[0]
+            if want == aid or (first and (want == first or want.startswith(first + " "))):
+                return aid
+        for aid, name, role in team:
+            if want in (name.lower(), role.lower()):
+                return aid
+        return ""
+
+    def _give_work(self, agent: Agent, text: str, *, behind: tuple[str, ...] = ()) -> bool:
+        """Put a piece of work at the head of a member's queue, once. With
+        ``behind``, it goes after the open work that starts with those
+        words: a fault is put right once the looking is done."""
+        import uuid
+
+        if agent.task_queue is None:
+            agent.task_queue = TaskQueue(tasks=[])
+        queue = agent.task_queue.tasks
+        open_now = ("pending", "in_progress")
+        if any((t.description or "") == text and t.status in open_now for t in queue):
+            return False
+        at = 0
+        if behind:
+            for i, t in enumerate(queue):
+                if t.status in open_now and (t.description or "").startswith(behind):
+                    at = i + 1
+        top = max((t.priority for t in queue), default=1)
+        queue.insert(at, Task(id=uuid.uuid4().hex[:12], description=text, priority=top))
+        return True
+
+    async def _ponder_as(
+        self, agent: Agent, prompt: str, system: str, *, quick: bool = False
+    ) -> str:
+        """One question an agent is given time to think about. ``quick`` is
+        for a question that is answered, not deliberated."""
+        self._meter_model_call(agent, "stages")
+        response = await self.consciousness.think(
+            agent_id=agent.id,
+            context=system,
+            prompt=prompt,
+            priority=Priority.HIGH,
+            max_tokens=8000,
+            metadata={"call_type": "stages", "quick": True}
+            if quick
+            else {"call_type": "stages", "ponder": True},
+        )
+        return str(response.content or "")
+
+    def _stages_record_for(self, agent: Agent) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """(mission, the way laid out for it) for the first of this agent's
+        missions that has one."""
+        from cortiva.core import stages as _st
+
+        mine, _state = self._missions_for(agent)
+        if not mine:
+            return None
+        records = _st.load(self.agents_dir)
+        for m in mine:
+            record = records.get(str(m["mission_id"]))
+            if record is not None:
+                return m, record
+        return None
+
+    def _stages_context(self, agent: Agent) -> str:
+        from cortiva.core import stages as _st
+
+        try:
+            got = self._stages_record_for(agent)
+            return _st.context_block(got[1], agent.id) if got else ""
+        except Exception:
+            logger.debug("stages context failed for %s", agent.id, exc_info=True)
+            return ""
+
+    def _kept_for_later(self, agent: Agent, idea: str) -> bool:
+        from cortiva.core import stages as _st
+
+        try:
+            got = self._stages_record_for(agent)
+            if got is None:
+                return False
+            return _st.keep_for_later(self.agents_dir, str(got[0]["mission_id"]), idea)
+        except Exception:
+            logger.debug("could not keep an idea for later", exc_info=True)
+            return False
+
+    def _lead_name(self, lead: Agent, team: list[tuple[str, str, str]]) -> str:
+        return next((name for aid, name, _ in team if aid == lead.id and name), lead.id)
+
+    def _place_checks(self, mission: dict[str, Any], record: dict[str, Any]) -> int:
+        """Give members the checks that are theirs and not yet made, a
+        couple at a time. Run again and again: a check that fell out of a
+        queue unrecorded is given again."""
+        from cortiva.core import stages as _st
+
+        team = self._mission_team(mission)
+        lead = self.agents.get(str(record.get("lead") or ""))
+        lead_name = self._lead_name(lead, team) if lead is not None else ""
+        placed = 0
+        holding: dict[str, int] = {}
+        for st in record.get("stages") or []:
+            for c in st.get("checks") or []:
+                who = str(c.get("who") or "")
+                agent = self.agents.get(who)
+                if c.get("order") or agent is None:
+                    continue
+                queue = agent.task_queue.tasks if agent.task_queue else []
+                if who not in holding:
+                    holding[who] = sum(
+                        1
+                        for t in queue
+                        if (t.description or "").startswith(_st.CHECK_MARK)
+                        and t.status in ("pending", "in_progress")
+                    )
+                text = _st.check_text(record, int(st["n"]), int(c["k"]), lead_name)
+                if any(
+                    (t.description or "") == text and t.status in ("pending", "in_progress")
+                    for t in queue
+                ):
+                    continue
+                if holding[who] >= self._CHECKS_AT_ONCE:
+                    continue
+                # In the order of the stages, each behind the one before.
+                if self._give_work(agent, text, behind=(_st.CHECK_MARK,)):
+                    holding[who] += 1
+                    placed += 1
+                    logger.info(
+                        "Stages: %s is to check %s.%s (%s): %s",
+                        who,
+                        st["n"],
+                        c["k"],
+                        str(st.get("name"))[:50],
+                        str(c.get("check"))[:120],
+                    )
+        return placed
+
+    def _kick_stages(self) -> None:
+        """Have each mission's lead lay out the way to its end, keep the
+        team's checks of it moving, and have the lead steer from what the
+        team found. The asks are pondered, minutes each; the heartbeat
+        never waits for them."""
+        from cortiva.core import missions as _ms
+        from cortiva.core import stages as _st
+
+        running = getattr(self, "_stages_task", None)
+        if running is not None and not running.done():
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_stages_at", 0.0) < 300.0:
+            return
+        self._stages_at = now
+        if not (self.agents_dir / _ms.MISSIONS_FILE).exists():
+            return
+
+        async def _run() -> None:
+            try:
+                missions = _ms.load(self.agents_dir)
+                state = _ms.load_state(self.agents_dir)
+            except Exception:
+                logger.debug("could not load missions for stages", exc_info=True)
+                return
+            tried: dict[str, float] = self.__dict__.setdefault("_stages_tried", {})
+            for m in missions:
+                mid = str(m["mission_id"])
+                if (state.get(mid) or {}).get("complete"):
+                    continue
+                lead = self._mission_lead(m)
+                if lead is None:
+                    continue
+                try:
+                    record = _st.of(self.agents_dir, mid)
+                    if record is None:
+                        if time.time() - tried.get(mid, 0.0) < self._STAGES_TRY_EVERY_S:
+                            continue
+                        tried[mid] = time.time()
+                        await self._lay_out_stages(lead, m)
+                        continue
+                    if _st.review_due(record):
+                        await self._steer_stages(lead, m)
+                        record = _st.of(self.agents_dir, mid) or record
+                    self._place_checks(m, record)
+                except Exception:
+                    logger.exception("stages failed for mission %s", mid)
+
+        try:
+            self._stages_task = asyncio.get_running_loop().create_task(_run())
+        except RuntimeError:
+            logger.debug("no running loop for stages", exc_info=True)
+
+    def _stages_have(self, mission: dict[str, Any]) -> str:
+        from cortiva.core import missions as _ms
+        from cortiva.core import routes as _rt
+
+        note = _ms.have_note(self.agents_dir, mission)[0]
+        return _rt.page_digest(note, (500, 900, 1500, 900, 1800)) if note else ""
+
+    async def _lay_out_stages(self, lead: Agent, mission: dict[str, Any]) -> None:
+        """Ask the lead for the way to the end: the stages, then each stage
+        by itself, then who makes each check. Each is its own question."""
+        from cortiva.core import stages as _st
+
+        mid = str(mission["mission_id"])
+        have = self._stages_have(mission)
+        end, names = _st.parse_stages(
+            await self._ponder_as(lead, _st.stages_prompt(mission, have), _st.SYSTEM)
+        )
+        if not names:
+            logger.info("Stages: %s named no way to the end of %s", lead.id, mid)
+            return
+        logger.info(
+            "Stages: %s lays out the way to '%s' in %d stages: %s",
+            lead.id,
+            end[:120],
+            len(names),
+            " → ".join(n[:60] for n in names),
+        )
+        numbers = self._measures_context(lead)
+        laid: list[tuple[str, bool | None, str, str, list[str]]] = []
+        for n in range(1, len(names) + 1):
+            ours, read, known, checks = _st.parse_stage(
+                await self._ponder_as(
+                    lead, _st.stage_prompt(mission, names, n, have, numbers), _st.SYSTEM
+                )
+            )
+            laid.append((names[n - 1], ours, read, known, checks))
+            logger.info(
+                "Stages: %s on stage %d (%s): %d check(s) named; believes: %s",
+                lead.id,
+                n,
+                names[n - 1][:60],
+                len(checks),
+                known[:120] or "not said",
+            )
+        record = _st.lay_out(mission, lead.id, end, laid)
+        team = self._mission_team(mission)
+        holding = {aid: 0 for aid, _, _ in team}
+        for stage in record["stages"]:
+            if not stage["checks"]:
+                continue
+            # Who is nearest a check is answered, not deliberated: pondered,
+            # each stage took the lead four to six minutes of thinking to
+            # share out five checks (Mini-2, 3 Dec 2026).
+            given = _st.parse_give(
+                await self._ponder_as(
+                    lead, _st.give_prompt(mission, stage, team, holding), _st.SYSTEM, quick=True
+                )
+            )
+            for k, said in given:
+                who = self._member_named(said, team)
+                if who and _st.give(record, int(stage["n"]), k, who):
+                    holding[who] = holding.get(who, 0) + 1
+        # A check given to nobody is nobody's: the rest go round the team.
+        others = [aid for aid, _, _ in team if aid != lead.id] or [lead.id]
+        for s in record["stages"]:
+            for c in s["checks"]:
+                if not c.get("who"):
+                    # To whoever holds fewest.
+                    c["who"] = min(others, key=lambda aid: holding.get(aid, 0))
+                    holding[c["who"]] = holding.get(c["who"], 0) + 1
+        records = _st.load(self.agents_dir)
+        records[mid] = record
+        _st.save(self.agents_dir, records)
+        total, _, _ = _st.counts(record)
+        logger.info("Stages: the way to the end of %s is laid out, %d check(s) given", mid, total)
+        self._place_checks(mission, record)
+
+    def _finished_since(self, agent_id: str, since_iso: str) -> list[str]:
+        """What a member finished since a moment, from their ledger."""
+        import json as _json
+        from datetime import UTC, datetime
+
+        try:
+            floor = datetime.fromisoformat(since_iso)
+            if floor.tzinfo is None:
+                floor = floor.replace(tzinfo=UTC)
+            at = floor.timestamp()
+        except ValueError:
+            at = time.time() - 86400
+        out: list[str] = []
+        try:
+            ledger = self.agents_dir / agent_id / self._DONE_LEDGER
+            for line in ledger.read_text(encoding="utf-8").splitlines():
+                rec = _json.loads(line)
+                if float(rec.get("at") or 0) >= at:
+                    out.append(str(rec.get("description") or "")[:110])
+        except (OSError, ValueError):
+            pass
+        return out
+
+    async def _steer_stages(self, lead: Agent, mission: dict[str, Any]) -> None:
+        """Ask the lead to steer from what the team found, and act on it:
+        members turned to what comes first, further checks given."""
+        from cortiva.core import stages as _st
+
+        mid = str(mission["mission_id"])
+        record = _st.of(self.agents_dir, mid)
+        if record is None:
+            return
+        team = self._mission_team(mission)
+        since = str(record.get("reviewed_at") or record.get("at") or "")
+        finished = {aid: self._finished_since(aid, since)[-6:] for aid, _, _ in team}
+        review = _st.parse_review(
+            await self._ponder_as(
+                lead,
+                _st.review_prompt(mission, record, team, finished, self._measures_context(lead)),
+                _st.SYSTEM,
+            )
+        )
+        record = _st.record_review(self.agents_dir, mid, review) or record
+        total, looked, faulty = _st.counts(record)
+        logger.info(
+            "Stages: %s steers %s (%d of %d checks made, %d not in order): %s; work goes "
+            "first to stage %s. %s",
+            lead.id,
+            mid,
+            looked,
+            total,
+            faulty,
+            "what is ours is in order"
+            if record.get("ready")
+            else "what is ours is not yet in order",
+            record.get("focus") or "(not said)",
+            str(record.get("why") or "")[:200],
+        )
+        lead_name = self._lead_name(lead, team)
+        for said, text in review["tell"]:
+            who = self._member_named(said, team)
+            member = self.agents.get(who)
+            if member is None or who == lead.id:
+                continue
+            if self._give_work(member, _st.steer_text(record, lead_name, text)):
+                logger.info("Stages: %s turns %s to: %s", lead.id, who, text[:200])
+        if review["check"]:
+            records = _st.load(self.agents_dir)
+            live = records.get(mid)
+            if live is not None:
+                for said, n, text in review["check"]:
+                    who = self._member_named(said, team)
+                    if who and _st.add_check(live, n, text, who) is not None:
+                        logger.info(
+                            "Stages: %s asks %s to check at stage %d: %s",
+                            lead.id,
+                            who,
+                            n,
+                            text[:140],
+                        )
+                _st.save(self.agents_dir, records)
+        if review["say"]:
+            logger.info("Stages: %s on where %s stands: %s", lead.id, mid, review["say"][:300])
+
+    async def _ipc_stage_list(self, token: str = "", **_: Any) -> dict[str, Any]:
+        who = self._chat_whoami(token)
+        if who is None:
+            return {"ok": False, "error": "this session has no valid token"}
+        agent = self.agents.get(who[0])
+        text = self._stages_context(agent) if agent is not None else ""
+        return {"ok": True, "text": text or "No way to the end has been laid out yet."}
+
+    async def _ipc_stage_found(
+        self,
+        token: str = "",
+        mission: str = "",
+        stage: int = 0,
+        check: int = 0,
+        order: str = "",
+        found: str = "",
+        fix: str = "",
+        **_: Any,
+    ) -> dict[str, Any]:
+        """A work session records what it saw when it made a check. A fault
+        it names becomes its agent's work to put right."""
+        from cortiva.core import missions as _ms
+        from cortiva.core import stages as _st
+
+        who = self._chat_whoami(token)
+        if who is None:
+            return {"ok": False, "error": "this session has no valid token"}
+        agent = self.agents.get(who[0])
+        if agent is None:
+            return {"ok": False, "error": "nobody here by that token"}
+        mid = str(mission or "").strip()
+        if not mid:
+            got = self._stages_record_for(agent)
+            if got is None:
+                return {"ok": False, "error": "no way to the end is laid out for your mission"}
+            mid = str(got[0]["mission_id"])
+        ok, said, fixes = _st.record_found(
+            self.agents_dir,
+            mid,
+            int(stage),
+            int(check),
+            agent.id,
+            order=order,
+            found=found,
+            fix=fix,
+        )
+        if not ok:
+            return {"ok": False, "error": said}
+        record = _st.of(self.agents_dir, mid) or {}
+        logger.info(
+            "Stages: %s looked at %s.%s and found it %s: %s",
+            agent.id,
+            stage,
+            check,
+            said,
+            " ".join(str(found).split())[:240],
+        )
+        # Looking comes before mending: a fault waits behind the checks still
+        # to be made, the costliest fault ahead of the others, until the lead
+        # has seen enough to say where the work goes first.
+        for one in fixes:
+            if self._give_work(
+                agent,
+                _st.fix_text(record, int(stage), int(check), one),
+                behind=(_st.CHECK_MARK, _st.FIX_MARK),
+            ):
+                logger.info("Stages: %s is to put right: %s", agent.id, one[:160])
+        m = next((x for x in _ms.load(self.agents_dir) if str(x["mission_id"]) == mid), None)
+        if m is not None:
+            self._place_checks(m, record)
+        tail = (
+            f" The {len(fixes)} fault(s) you named are now your work, the costliest first."
+            if fixes
+            else ""
+        )
+        return {
+            "ok": True,
+            "text": f"recorded: check {stage}.{check} is {said}. Your lead and the team now "
+            f"see what you found.{tail}",
+        }
+
     def _kick_measure_probe(self) -> None:
         """Read every declared number if a read is due and none is running.
         Network calls, so off the loop; the heartbeat never waits."""
@@ -12612,6 +13094,21 @@ class Fabric:
                 if m is None:
                     owed.pop(key, None)
                     continue
+                # Where the lead has laid out the way to the end, a team
+                # standing still is steered by the lead from what was found.
+                # Asked one by one for a bold idea instead, five members
+                # finished 565 new things to catch or fetch people in a
+                # fortnight and not one look at what was already there
+                # (Mini-2, 19 Nov to 3 Dec 2026).
+                from cortiva.core import stages as _st
+
+                if _st.of(self.agents_dir, row["mission_id"]) is not None:
+                    owed.pop(key, None)
+                    _ms.record_still_ask(
+                        self.agents_dir, row["mission_id"], row["condition"], row["who"]
+                    )
+                    self._stages_at = 0.0
+                    continue
                 # Nobody chooses a route before someone has looked at what
                 # the business already has.
                 page = _ms.have_note(self.agents_dir, m)[0]
@@ -12915,6 +13412,9 @@ class Fabric:
         top = max((t.priority for t in queue), default=1)
         low = min((t.priority for t in queue), default=1)
         for idea in bold:
+            if self._kept_for_later(agent, idea):
+                logger.info("Route: %s's bolder idea is kept for later: %s", agent.id, idea[:160])
+                continue
             text = _rt.bold_text(idea, end)
             if text not in open_now:
                 queue.append(Task(id=uuid.uuid4().hex[:12], description=text, priority=low))
@@ -13364,6 +13864,9 @@ class Fabric:
         known_ctx = self._known_work_context(agent)
         if known_ctx:
             context = context + "\n\n---\n\n" + known_ctx
+        stages_ctx = self._stages_context(agent)
+        if stages_ctx:
+            context = context + "\n\n---\n\n" + stages_ctx
 
         # A due founder brief keeps confronting the org head on reassess too —
         # it self-resolves only when the brief is actually sent.
@@ -13545,6 +14048,7 @@ class Fabric:
         self._kick_measure_probe()
         self._kick_picture_collect()
         self._kick_watcher()
+        self._kick_stages()
         self._kick_allhands()
 
         # Process scheduled actions
@@ -14269,6 +14773,8 @@ class Fabric:
         server.register("measure.declare", self._ipc_measure_declare)
         server.register("measure.list", self._ipc_measure_list)
         server.register("measure.looked", self._ipc_measure_looked)
+        server.register("stage.list", self._ipc_stage_list)
+        server.register("stage.found", self._ipc_stage_found)
         server.register("mission.prove", self._ipc_mission_prove)
         server.register("mission.witness", self._ipc_mission_witness)
         server.register("mission.list", self._ipc_mission_list)

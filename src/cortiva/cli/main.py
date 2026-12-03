@@ -1594,6 +1594,42 @@ def cmd_measure(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def cmd_stage(args: argparse.Namespace) -> None:
+    """The way to a mission's end, from inside a work session."""
+    import os
+    from pathlib import Path
+
+    from cortiva.core.ipc import FabricClient
+
+    token = os.environ.get("CORTIVA_CHAT_TOKEN", "")
+    sock = os.environ.get("CORTIVA_FABRIC_SOCK", "")
+    if not token or not sock:
+        print("The way to the end is not available here: no session token.")
+        sys.exit(1)
+    client = FabricClient(socket_path=Path(sock))
+    try:
+        if args.stage_command == "found":
+            resp = client.send_sync(
+                "stage.found",
+                token=token,
+                mission=args.mission,
+                stage=args.stage,
+                check=args.check,
+                order=args.order,
+                found=args.found,
+                fix=args.fix,
+            )
+        else:
+            resp = client.send_sync("stage.list", token=token)
+        if not resp.get("ok"):
+            print(f"failed: {resp.get('error', 'unknown error')}")
+            sys.exit(1)
+        print(resp.get("text") or "ok")
+    except Exception as exc:
+        print(f"The way to the end is unreachable: {exc}")
+        sys.exit(1)
+
+
 def cmd_mission(args: argparse.Namespace) -> None:
     """Prove a mission condition that is the team's to prove, from a work session."""
     import os
@@ -2225,6 +2261,21 @@ def build_parser() -> argparse.ArgumentParser:
     image_top.add_argument("--wait", type=float, default=180.0, help="Seconds to wait for it")
     image_top.add_argument("--shape", default="wide", choices=["wide", "square", "tall"])
 
+    stage_top = subparsers.add_parser(
+        "stage", help="The way to a mission's end, stage by stage, from a work session"
+    )
+    stage_sub = stage_top.add_subparsers(dest="stage_command")
+    stage_sub.add_parser("list", help="The stages, what was found at each, where work goes first")
+    stage_found = stage_sub.add_parser("found", help="Record what you saw when you made a check")
+    stage_found.add_argument("--mission", default="", help="Mission id (yours, if left out)")
+    stage_found.add_argument("--stage", type=int, required=True)
+    stage_found.add_argument("--check", type=int, required=True)
+    stage_found.add_argument(
+        "--order", required=True, help="in-order, not-in-order or could-not-tell"
+    )
+    stage_found.add_argument("--found", required=True, help="What you saw, with figures")
+    stage_found.add_argument("--fix", default="", help="Faults to put right; semicolons between")
+
     measure_top = subparsers.add_parser(
         "measure", help="Numbers the company is held to, from a work session"
     )
@@ -2490,6 +2541,11 @@ def main() -> None:
             parser.parse_args(["mission", "--help"])
     elif args.command == "image":
         cmd_image(args)
+    elif args.command == "stage":
+        if args.stage_command in ("list", "found"):
+            cmd_stage(args)
+        else:
+            parser.parse_args(["stage", "--help"])
     elif args.command == "measure":
         if args.measure_command in ("declare", "list", "looked"):
             cmd_measure(args)
