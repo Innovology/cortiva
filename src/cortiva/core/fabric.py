@@ -10157,6 +10157,13 @@ class Fabric:
                     except Exception:
                         logger.exception("could not read what was asked for %s", mid)
                         unread = 0
+                    # What they have since said is settled is closed on
+                    # their word, before anyone is given it.
+                    if not unread:
+                        try:
+                            await self._settle_asks(lead, m)
+                        except Exception:
+                            logger.exception("could not settle what was asked for on %s", mid)
                     # What they said to stop is taken off the way as soon
                     # as it has been read, not at the next steer.
                     if not unread:
@@ -10297,6 +10304,49 @@ class Fabric:
             if kind in ("team", "owner") and not (seen.get(str(cond["id"])) or {}).get("met"):
                 out.append((str(cond["id"]), str(cond.get("describe") or "")))
         return out
+
+    async def _settle_asks(self, lead: Agent, mission: dict[str, Any]) -> None:
+        """Hold each thing still asked for against what whoever set the
+        mission has written since. Where they have said it is done, or no
+        longer wanted, it is closed on their word and its check gets no
+        more work. A few asks a pass."""
+        from cortiva.core import asks as _as
+        from cortiva.core import stages as _st
+
+        mid = str(mission["mission_id"])
+        ledger = _as.of(self.agents_dir, mid)
+        if not ledger.get("asks"):
+            return
+        issuer, addresses = self._mission_setter(mission)
+        team = [aid for aid, _, _ in self._mission_team(mission)]
+        mail = _as.messages(
+            self.agents_dir, team, addresses, since=str(mission.get("issued_at") or "")
+        )
+        title = str(mission.get("title") or "")
+        for ask, later in _as.unsettled(ledger, mail)[: _as.SETTLE_AT_ONCE]:
+            by = _as.parse_settle(
+                await self._ponder_as(
+                    lead, _as.settle_prompt(issuer, ask, later, title), _st.SYSTEM
+                ),
+                len(later),
+            )
+            done = _as.settled(self.agents_dir, mid, int(ask["n"]), later, by, issuer)
+            if not by or done is None:
+                continue
+            record = _st.of(self.agents_dir, mid) or {}
+            pairs = [
+                (int(st["n"]), int(c["k"]))
+                for st in record.get("stages") or []
+                for c in st.get("checks") or []
+                if int(c.get("ask") or 0) == int(ask["n"])
+            ]
+            _st.set_aside(self.agents_dir, mid, pairs, str(done.get("where"))[:200])
+            logger.info(
+                "Asked: what %s asked for (%s) is settled on their own word: %s",
+                issuer,
+                str(ask.get("what"))[:120],
+                str(done.get("where"))[:260],
+            )
 
     def _keep_asks_moving(self, mission: dict[str, Any], record: dict[str, Any]) -> int:
         """Something whoever set the mission asked for never sits with

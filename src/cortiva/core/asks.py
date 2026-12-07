@@ -740,6 +740,100 @@ def answer(
 
 
 # ----------------------------------------------------------------------
+# What they have since said is settled
+# ----------------------------------------------------------------------
+
+SETTLE_AT_ONCE = 6
+
+
+def unsettled(
+    record: dict[str, Any], mail: list[dict[str, Any]]
+) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
+    """(ask, what the setter has written since asking) for each thing still
+    asked for that has not been held against everything written since."""
+    out: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+    for a in record.get("asks") or []:
+        if not isinstance(a, dict) or a.get("kind") != WANTS or a.get("state") != OPEN:
+            continue
+        later = [m for m in mail if str(m.get("at") or "") > _last(a)]
+        seen = str(a.get("settle_seen") or "")
+        if later and str(later[-1].get("at") or "") > seen:
+            out.append((a, later[-40:]))
+    return out
+
+
+def settle_prompt(issuer: str, ask: dict[str, Any], later: list[dict[str, Any]], title: str) -> str:
+    """One small question about one thing asked for: has the setter since
+    said it is done, or no longer wanted?
+
+    Read back to the day the mission was set, a founder's "my credentials
+    do not work" stood as something still asked for, though four days later
+    he had written that he had signed in. A lead gave it to herself, a
+    member made a new password, and it was sent to him by email three
+    weeks after he had stopped needing one (Mini-2, 7 Dec 2026)."""
+    said = "\n".join(f'- {day}: "{text[:300]}"' for day, text in words(ask))
+    listed = "\n".join(
+        f"{i}. ({_day(str(m.get('at')))}, to {', '.join(m.get('to') or [])}) "
+        f'"{" ".join(str(m.get("words")).split())[:260]}"'
+        for i, m in enumerate(later, 1)
+    )
+    return (
+        f"{issuer}, who set the mission '{title}', asked for something in these "
+        f"words:\n{said}\nYour team took that as: {ask.get('what')}.\n\n"
+        f"Since then {issuer} has written these to your team, in order:\n{listed}\n\n"
+        f"Does anything {issuer} wrote later say that this is done, has happened, or is no "
+        f"longer wanted? Go only by what {issuer} wrote, not by what you believe has been "
+        "done.\n"
+        "Answer with one line and nothing else:\n"
+        "SETTLED: <the number of the message that says so>\n"
+        "or\n"
+        "STANDS"
+    )
+
+
+def parse_settle(answer: str, count: int) -> int:
+    """The number of the later message that settles it, or 0."""
+    for raw in str(answer or "").splitlines():
+        line = raw.strip().lstrip("-*• ").strip("* ")
+        if line.upper().startswith("STANDS"):
+            return 0
+        m = re.match(r"SETTLED\W{0,6}(\d{1,3})", line, re.I)
+        if m and 1 <= int(m.group(1)) <= count:
+            return int(m.group(1))
+    return 0
+
+
+def settled(
+    agents_dir: Path,
+    mission_id: str,
+    n: int,
+    later: list[dict[str, Any]],
+    by: int,
+    issuer: str,
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Record that an ask has been held against what was written since:
+    closed on the setter's own word when a later message settles it."""
+    records = load(agents_dir)
+    ask = ask_of(records.get(str(mission_id)) or {}, n)
+    if ask is None or not later:
+        return None
+    ask["settle_seen"] = str(later[-1].get("at") or "")
+    if 1 <= by <= len(later):
+        message = later[by - 1]
+        ask["state"] = SEEN
+        ask["where"] = (
+            f"{issuer} wrote on {_day(str(message.get('at')))}: "
+            f'"{" ".join(str(message.get("words")).split())[:220]}"'
+        )
+        ask["answered_at"] = _now(now).isoformat()
+        ask.pop("claim", None)
+    save(agents_dir, records)
+    return ask
+
+
+# ----------------------------------------------------------------------
 # What is said to be there, weighed against what they wrote
 # ----------------------------------------------------------------------
 

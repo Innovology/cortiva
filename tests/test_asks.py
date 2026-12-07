@@ -589,6 +589,69 @@ def test_what_the_setter_asks_for_becomes_a_members_work_and_what_they_stop_is_s
     assert len(asked) == put
 
 
+def test_what_the_setter_has_since_said_is_settled_is_closed_on_their_word(
+    tmp_path: Path,
+) -> None:
+    answers = {"Does anything Olu wrote later say": "SETTLED: 2\n"}
+    fab, asked = _fabric(
+        tmp_path, answers, {"do not work": "WANTS: a way to sign in to the ledger"}
+    )
+    lead = fab.agents["lead"]
+    mission = ms.load(tmp_path)[0]
+    record = _record()
+    st.add_check(record, 2, "Olu asked for this: a way to sign in. Is it there?", "ana", ask=1)
+    record["reviewed_at"] = datetime.now(UTC).isoformat()
+    st.save(tmp_path, {"m-1": record})
+    _mail(
+        tmp_path, "ana", "a1", "2026-11-13T08:00:00+00:00", "Re: Sign in", "My details do not work"
+    )
+    _mail(tmp_path, "ben", "b1", "2026-11-15T08:00:00+00:00", "Re: Coding", "Use the new chart.")
+    _mail(tmp_path, "ben", "b2", "2026-11-17T08:00:00+00:00", "Re: Sign in", "I got in yesterday.")
+    assert asyncio.run(fab._read_asks(lead, mission)) == 0
+    assert asks.ask_of(asks.of(tmp_path, "m-1"), 1)["state"] == asks.OPEN
+
+    asyncio.run(fab._settle_asks(lead, mission))
+
+    put = asked[-1]
+    assert '- 13 Nov: "My details do not work"' in put
+    assert '1. (15 Nov, to ben) "Use the new chart."' in put
+    assert (
+        '2. (17 Nov, to ben) "I got in yesterday."' in put
+        and "My details" not in put.split("Since then")[1]
+    )
+    one = asks.ask_of(asks.of(tmp_path, "m-1"), 1)
+    assert one["state"] == asks.SEEN
+    assert one["where"] == 'Olu wrote on 17 Nov: "I got in yesterday."'
+    # Its check gets no more work, and nobody is asked about it again.
+    live = st.of(tmp_path, "m-1")
+    assert live is not None and st.check_of(live, 2, 2)["order"] == "set aside"
+    assert fab._keep_asks_moving(mission, live) == 0
+    count = len(asked)
+    asyncio.run(fab._settle_asks(lead, mission))
+    assert len(asked) == count
+    # What stands is held against what is written later, once, and not again until more is.
+    answers["Does anything Olu wrote later say"] = "STANDS\n"
+    asks.record_read(
+        tmp_path,
+        "m-1",
+        {
+            "key": "k9",
+            "at": "2026-11-14T08:00:00+00:00",
+            "to": ["ana"],
+            "subject": "s",
+            "words": "w",
+        },
+        [(asks.WANTS, "the bank statements each Monday", 0)],
+    )
+    asyncio.run(fab._settle_asks(lead, mission))
+    assert len(asked) == count + 1
+    two = asks.ask_of(asks.of(tmp_path, "m-1"), 2)
+    assert two["state"] == asks.OPEN and two["settle_seen"] == "2026-11-17T08:00:00+00:00"
+    asyncio.run(fab._settle_asks(lead, mission))
+    assert len(asked) == count + 1
+    assert asks.parse_settle("**SETTLED:** 3", 2) == 0 and asks.parse_settle("- SETTLED: 2", 2) == 2
+
+
 def test_a_claim_nobody_can_be_got_to_weigh_is_taken_as_said_after_a_few_tries(
     tmp_path: Path,
 ) -> None:
