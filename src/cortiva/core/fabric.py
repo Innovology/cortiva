@@ -6552,6 +6552,14 @@ class Fabric:
         inbox = d / "inbox"
         if inbox.is_dir() and any(inbox.glob("*.json")):
             return True  # unread mail
+        if inbox.is_dir():
+            # A note a colleague's session left here as a file, lately.
+            try:
+                fresh = time.time() - self._NOTE_STALE_H * 3600.0
+                if any(p.stat().st_mtime >= fresh for p in inbox.glob("*.md")):
+                    return True
+            except OSError:
+                pass
         read = inbox / "read"
         if read.is_dir():
             try:
@@ -12568,6 +12576,107 @@ class Fabric:
             lines.append(f"- **{e.what}** — owed by {e.sender}; due {e.due_at} ({when}) — {tag}")
         return "\n".join(lines)
 
+    # A note left in an inbox that nobody read for this long is filed unread
+    # and counted, not delivered late as if it were news; and a few at a
+    # time, the newest first.
+    _NOTE_STALE_H = 3.0
+    _NOTES_AT_ONCE = 6
+
+    @staticmethod
+    def _parse_note(text: str, name: str) -> dict[str, str]:
+        """A note written as a file: who it is from and about, from the
+        lines at its head where it has them, and what it says."""
+        head: dict[str, str] = {}
+        body = text
+        lines = text.splitlines()
+        if lines and lines[0].strip() == "---":
+            for i, line in enumerate(lines[1:60], 1):
+                if line.strip() == "---":
+                    body = "\n".join(lines[i + 1 :])
+                    break
+                key, sep, value = line.partition(":")
+                if sep and key.strip() and len(key) <= 20:
+                    head[key.strip().lower()] = value.strip().strip("\"'")
+        subject = head.get("subject") or head.get("re") or ""
+        if not subject:
+            first = next((ln.strip("# ").strip() for ln in body.splitlines() if ln.strip()), "")
+            subject = first[:120] or name
+        return {"from": head.get("from", ""), "subject": subject, "text": body.strip()}
+
+    def _inbox_notes(self, agent: Agent, inbox: Path, read_dir: Path) -> list[dict]:
+        """Notes a colleague's work session, or a station, left in this
+        inbox as files of their own making, as messages.
+
+        Only mail the node delivered was ever read. Work sessions also
+        write a note straight into a colleague's inbox, and one lead's
+        station filed every delegation that way: 684 such notes lay unread
+        in five inboxes, among them a member's request that a colleague
+        publish the article he had just written (Mini-2, 7 Dec 2026)."""
+        try:
+            paths = sorted(
+                (p for p in inbox.glob("*.md") if p.is_file()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+        except OSError:
+            return []
+        if not paths:
+            return []
+        try:
+            cards = self._load_directory_cards()
+        except Exception:
+            cards = []
+        known: dict[str, str] = {}
+        for c in cards:
+            email = str(c.get("email") or "")
+            for key in (c.get("id"), c.get("first"), c.get("name")):
+                if key and email:
+                    known[str(key).strip().lower()] = email
+        now = time.time()
+        out: list[dict] = []
+        stale = 0
+        for p in paths:
+            try:
+                age_h = (now - p.stat().st_mtime) / 3600.0
+                fresh = age_h <= self._NOTE_STALE_H
+                if fresh and len(out) >= self._NOTES_AT_ONCE:
+                    continue  # the next look takes it
+                note = self._parse_note(p.read_text(encoding="utf-8", errors="replace"), p.name)
+                read_dir.mkdir(exist_ok=True)
+                p.rename(read_dir / p.name)
+            except OSError:
+                continue
+            if not fresh:
+                stale += 1
+                continue
+            said = note["from"]
+            who = re.sub(r"\(.*?\)", "", said).strip().lower()
+            sender = said if "@" in said else known.get(who) or known.get(who.split(" ")[0], "")
+            out.append(
+                {
+                    "from": sender or said or "a colleague's work session",
+                    "subject": f"{note['subject']} (a note left in your inbox; the whole of "
+                    f"it is in inbox/read/{p.name})",
+                    "text": note["text"][:4000],
+                }
+            )
+        if stale:
+            logger.info(
+                "Inbox: %d note(s) left for %s as files had gone unread for more than %.0fh "
+                "and are filed unread in inbox/read",
+                stale,
+                agent.id,
+                self._NOTE_STALE_H,
+            )
+        if out:
+            logger.info(
+                "Inbox: %s is shown %d note(s) left as files: %s",
+                agent.id,
+                len(out),
+                "; ".join(str(m["subject"])[:70] for m in out)[:300],
+            )
+        return out
+
     def _email_inbox_context(self, agent: Agent) -> str:
         """Read the agent's delivered email inbox and render it for the wake
         context, then move read mail aside so it surfaces only once.
@@ -12581,10 +12690,11 @@ class Fabric:
         if not inbox.is_dir():
             return ""
         files = sorted(p for p in inbox.glob("*.json") if p.is_file())
-        if not files:
-            return ""
         read_dir = inbox / "read"
-        items: list[dict] = []
+        # What a colleague's work session left here as a file of its own.
+        items: list[dict] = self._inbox_notes(agent, inbox, read_dir)
+        if not files and not items:
+            return ""
         for p in files:
             try:
                 items.append(json.loads(p.read_text(encoding="utf-8")))

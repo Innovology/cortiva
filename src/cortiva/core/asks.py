@@ -911,7 +911,9 @@ def go_on_text(
         "what you wait for (a secret, money, a signature), say exactly that and what you "
         "tried. Then record what is there now: `cortiva stage found --mission "
         f"{mission_id} --stage {n} --check {k} --order <in-order|not-in-order> --found "
-        '"<what you see>"`.'
+        '"<what you see>"`. Where your piece needs a teammate\'s hands or yes to reach the '
+        'real thing, add `--needs "<who>: <what, and where it is>"`: that makes it their '
+        "next work, which a note left for them does not."
     )
 
 
