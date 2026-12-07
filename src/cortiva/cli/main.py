@@ -1621,7 +1621,9 @@ def cmd_stage(args: argparse.Namespace) -> None:
                 needs=args.needs,
             )
         else:
-            resp = client.send_sync("stage.list", token=token)
+            resp = client.send_sync(
+                "stage.list", token=token, full=bool(getattr(args, "full", False))
+            )
         if not resp.get("ok"):
             print(f"failed: {resp.get('error', 'unknown error')}")
             sys.exit(1)
@@ -2266,7 +2268,12 @@ def build_parser() -> argparse.ArgumentParser:
         "stage", help="The way to a mission's end, stage by stage, from a work session"
     )
     stage_sub = stage_top.add_subparsers(dest="stage_command")
-    stage_sub.add_parser("list", help="The stages, what was found at each, where work goes first")
+    stage_list = stage_sub.add_parser(
+        "list", help="The stages, what was found at each, where work goes first"
+    )
+    stage_list.add_argument(
+        "--full", action="store_true", help="Every finding written out whole, not held in view"
+    )
     stage_found = stage_sub.add_parser("found", help="Record what you saw when you made a check")
     stage_found.add_argument("--mission", default="", help="Mission id (yours, if left out)")
     stage_found.add_argument("--stage", type=int, required=True)

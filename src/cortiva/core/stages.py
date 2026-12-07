@@ -415,12 +415,30 @@ def give(record: dict[str, Any], n: int, k: int, who: str) -> bool:
     return True
 
 
-def add_check(record: dict[str, Any], n: int, text: str, who: str) -> dict[str, Any] | None:
-    """A check the lead asks for later, or asks to be made again."""
+def add_check(
+    record: dict[str, Any], n: int, text: str, who: str, *, ask: int = 0
+) -> dict[str, Any] | None:
+    """A check the lead asks for later, or asks to be made again. ``ask``
+    is the number of something the mission's setter asked for, when the
+    check is whether that is there to be seen: one check for each."""
     stage = stage_of(record, n)
-    text = " ".join(str(text or "").split())[:240]
+    text = " ".join(str(text or "").split())[: 520 if ask else 240]
     if stage is None or len(text) < 8:
         return None
+    if ask:
+        held = next(
+            (
+                c
+                for st in record.get("stages") or []
+                for c in st.get("checks") or []
+                if int(c.get("ask") or 0) == int(ask)
+            ),
+            None,
+        )
+        if held is not None:
+            if held.get("order") != "in order":
+                held["who"] = who
+            return held
     checks: list[dict[str, Any]] = stage.setdefault("checks", [])
     same = next((c for c in checks if str(c.get("check")).lower() == text.lower()), None)
     if same is not None:
@@ -434,8 +452,73 @@ def add_check(record: dict[str, Any], n: int, text: str, who: str) -> dict[str, 
         "found": "",
         "fixes": [],
     }
+    if ask:
+        new["ask"] = int(ask)
     checks.append(new)
     return new
+
+
+def ask_checks(record: dict[str, Any]) -> dict[int, str]:
+    """Who is seeing to each thing the setter asked for, by its number."""
+    out: dict[int, str] = {}
+    for st in record.get("stages") or []:
+        for c in st.get("checks") or []:
+            n = int(c.get("ask") or 0)
+            if not n:
+                continue
+            where = f"check {st['n']}.{c['k']}"
+            if not c.get("order"):
+                out[n] = f"{c.get('who')} is to see to it ({where}, not looked at yet)"
+            else:
+                out[n] = (
+                    f"{c.get('by') or c.get('who')} looked {_when(str(c.get('at') or ''))} "
+                    f"({where}): {str(c['order']).upper()}. {str(c.get('found'))[:200]}"
+                )
+    return out
+
+
+def set_aside(
+    agents_dir: Path,
+    mission_id: str,
+    pairs: list[tuple[int, int]],
+    why: str,
+    *,
+    now: datetime | None = None,
+) -> list[tuple[int, int]]:
+    """Checks that get no more work because whoever set the mission said to
+    stop what they are about. What was waited on for them is waited on no
+    longer, and nor is anything a member said they could not do without:
+    that is said again if it is still so."""
+    records = load(agents_dir)
+    record = records.get(str(mission_id))
+    if record is None:
+        return []
+    done: list[tuple[int, int]] = []
+    for n, k in pairs:
+        check = check_of(record, n, k)
+        if check is None or check.get("order") in ("in order", "set aside"):
+            continue
+        check.update(
+            {
+                "order": "set aside",
+                "aside": " ".join(str(why or "").split())[:200],
+                "fixes": [],
+                "at": _now(now).isoformat(),
+            }
+        )
+        check.pop("needs", None)
+        check.pop("again", None)
+        done.append((int(n), int(k)))
+    if done:
+        record["waits"] = [
+            w
+            for w in record.get("waits") or []
+            if isinstance(w, dict)
+            and not w.get("by")
+            or (isinstance(w, dict) and w.get("n") and (w.get("n"), w.get("k")) not in done)
+        ]
+        save(agents_dir, records)
+    return done
 
 
 def check_text(record: dict[str, Any], n: int, k: int, lead_name: str = "") -> str:
@@ -443,6 +526,12 @@ def check_text(record: dict[str, Any], n: int, k: int, lead_name: str = "") -> s
     stage = stage_of(record, n) or {}
     check = check_of(record, n, k) or {}
     asks = f" {lead_name} asks this of you." if lead_name else ""
+    if check.get("ask"):
+        asks += (
+            " Whoever set the mission asked for this themselves: it is in order only when "
+            "they would see it done, and a reply to them is not that. Where it is not "
+            "there, name under --fix what you will make or change so that it is."
+        )
     # What it is comes first: a piece of work is known by its first words.
     return (
         f"{CHECK_MARK} {n}.{k}: {check.get('check')}. This is stage {n} "
@@ -618,9 +707,10 @@ def _hours_since(iso: str, now: datetime) -> float | None:
     return (now - then).total_seconds() / 3600.0
 
 
-def review_due(record: dict[str, Any], *, now: datetime | None = None) -> bool:
-    """Whether the lead should look again: something new was found a while
-    ago, or a day has gone by."""
+def review_due(record: dict[str, Any], *, now: datetime | None = None, asked_at: str = "") -> bool:
+    """Whether the lead should look again: whoever set the mission has
+    asked for something since she last did, something new was found a
+    while ago, or a day has gone by."""
     now = _now(now)
     since = _hours_since(str(record.get("reviewed_at") or record.get("at") or ""), now)
     if since is None:
@@ -629,6 +719,8 @@ def review_due(record: dict[str, Any], *, now: datetime | None = None) -> bool:
         return True
     found = _hours_since(str(record.get("found_at") or ""), now)
     reviewed = str(record.get("reviewed_at") or record.get("at") or "")
+    if asked_at and str(asked_at) > reviewed:
+        return True
     new = bool(record.get("found_at")) and str(record.get("found_at")) > reviewed
     return new and found is not None and since >= REVIEW_AFTER_FOUND_H
 
@@ -640,8 +732,39 @@ def _when(iso: str) -> str:
         return ""
 
 
-def page(record: dict[str, Any], *, for_member: str = "") -> str:
-    """The way to the end as it stands: what was believed, what was found."""
+# How much of the team's page goes in front of a mind. Written out whole,
+# with every finding and every ask of a colleague ever made, the page ran
+# to 72,000 characters and was in every member's every piece of work
+# (Mini-2, 7 Dec 2026): what is in order is a number, what is not is a
+# line, and a member's own findings are theirs to read in full.
+PAGE_FOUND = 200
+PAGE_OWN_FOUND = 320
+PAGE_FAULTS = 5
+PAGE_OWN_FAULTS = 8
+PAGE_NEEDS = 2
+PAGE_WAITS = 5
+
+
+def _short(text: Any, limit: int) -> str:
+    said = " ".join(str(text or "").split())
+    return said if len(said) <= limit else said[:limit].rstrip() + " …"
+
+
+def _needs_shown(check: dict[str, Any]) -> list[dict[str, Any]]:
+    """The asks of a colleague still worth showing on a check: the latest
+    to each person, a couple at most."""
+    latest: dict[str, dict[str, Any]] = {}
+    for need in check.get("needs") or []:
+        if isinstance(need, dict):
+            latest[_norm(str(need.get("who")))] = need
+    rows = sorted(latest.values(), key=lambda r: str(r.get("at") or ""))
+    return rows[-PAGE_NEEDS:]
+
+
+def page(record: dict[str, Any], *, for_member: str = "", full: bool = False) -> str:
+    """The way to the end as it stands: what was believed, what was found.
+    Held in view: what is in order is named by its number, what is not is
+    told in a line. ``full`` writes every finding out whole."""
     lead = str(record.get("lead") or "the lead")
     lines = [
         f"## 🧭 The way to the end: {record.get('title')}",
@@ -653,36 +776,84 @@ def page(record: dict[str, Any], *, for_member: str = "") -> str:
         ours = st.get("ours")
         whose = "" if ours is None else " (ours to change)" if ours else " (not ours to change)"
         lines.append(f"{st['n']}. **{st['name']}**{whose}")
+        looked = [c for c in st.get("checks") or [] if c.get("order")]
         if st.get("read"):
-            lines.append(f"   Read by: {st['read']}")
-        if st.get("known"):
+            lines.append(f"   Read by: {st['read'] if full else _short(st['read'], 200)}")
+        if st.get("known") and (full or not looked):
             lines.append(f"   {lead} believed, before anyone looked: {st['known']}")
+        settled: list[str] = []
+        earlier: list[str] = []
+        faults = sorted(
+            (
+                c
+                for c in st.get("checks") or []
+                if c.get("order") in ("not in order", "could not tell")
+            ),
+            key=lambda c: str(c.get("at") or ""),
+        )
+        latest = {int(c["k"]) for c in faults[-PAGE_FAULTS:]}
+        if for_member:
+            theirs = [
+                c for c in faults if for_member in (str(c.get("who")), str(c.get("by") or ""))
+            ]
+            latest |= {int(c["k"]) for c in theirs[-PAGE_OWN_FAULTS:]}
         for c in st.get("checks") or []:
             who = str(c.get("who") or "nobody yet")
+            own = bool(for_member) and for_member in (who, str(c.get("by") or ""))
             mine = " ← yours" if for_member and who == for_member else ""
-            if c.get("order"):
-                fixes = "; ".join(c.get("fixes") or [])
+            what = c["check"] if full else _short(c["check"], PAGE_OWN_FOUND if own else 160)
+            if not full and c.get("order") in ("in order", "set aside"):
+                # Named by its number; nothing more of it is anybody's work.
+                settled.append(
+                    f"{st['n']}.{c['k']}" + (" (set aside)" if c["order"] == "set aside" else "")
+                )
+                continue
+            if not full and c.get("order") and int(c["k"]) not in latest:
+                earlier.append(f"{st['n']}.{c['k']}")
+                continue
+            if c.get("order") == "set aside":
                 lines.append(
-                    f"   - {st['n']}.{c['k']} {c['check']} — {c.get('by') or who} looked "
+                    f"   - {st['n']}.{c['k']} {what} — set aside, no more work goes "
+                    f"to it: {c.get('aside')}"
+                )
+            elif c.get("order"):
+                fixes = "; ".join(c.get("fixes") or [])
+                found = (
+                    c.get("found")
+                    if full
+                    else _short(c.get("found"), PAGE_OWN_FOUND if own else PAGE_FOUND)
+                )
+                if fixes and not full:
+                    fixes = _short(fixes, PAGE_FOUND)
+                lines.append(
+                    f"   - {st['n']}.{c['k']} {what} — {c.get('by') or who} looked "
                     f"{_when(str(c.get('at') or ''))}: {str(c['order']).upper()}. "
-                    f"{c.get('found')}" + (f" To put right: {fixes}." if fixes else "") + mine
+                    f"{found}" + (f" To put right: {fixes}." if fixes else "") + mine
                 )
             else:
                 again = ", to be looked at again" if c.get("again") else ""
                 lines.append(
-                    f"   - {st['n']}.{c['k']} {c['check']} — not looked at yet ({who}{again})"
-                    + mine
+                    f"   - {st['n']}.{c['k']} {what} — not looked at yet ({who}{again})" + mine
                 )
-            for need in c.get("needs") or []:
+            for need in (c.get("needs") or []) if full else _needs_shown(c):
                 yours = " ← waits on you" if for_member and need.get("who") == for_member else ""
                 lines.append(
                     f"     Done by {need.get('by')} and waiting on a yes from "
                     f"{need.get('who')} since {_when(str(need.get('at') or ''))}: "
-                    f"{need.get('what')}{yours}"
+                    f"{need.get('what') if full else _short(need.get('what'), PAGE_FOUND)}{yours}"
                 )
-        own = [str(o) for o in st.get("own") or []]
-        if own:
-            lines.append("   The team could itself, waiting on nobody: " + "; ".join(own))
+        if earlier:
+            lines.append(
+                "   Not in order when last looked at, further back (`cortiva stage list "
+                "--full` has each): " + ", ".join(earlier)
+            )
+        if settled:
+            lines.append("   In order, or set aside: " + ", ".join(settled))
+        could = [str(o) for o in st.get("own") or []]
+        if could and not full:
+            could = [_short(o, PAGE_FOUND) for o in could[-2:]]
+        if could:
+            lines.append("   The team could itself, waiting on nobody: " + "; ".join(could))
     if record.get("reviewed_at"):
         focus = stage_of(record, int(record.get("focus") or 0))
         ready = (
@@ -697,11 +868,21 @@ def page(record: dict[str, Any], *, for_member: str = "") -> str:
             + (f" {record.get('why')}" if record.get("why") else ""),
         ]
     waits = _waits_standing(record)
+    if waits and not full:
+        # Said by several members in several wordings, one wait is one line:
+        # the latest said of each person, about each set of numbered things.
+        told: dict[tuple[str, frozenset[str]], dict[str, Any]] = {}
+        for w in waits:
+            told[(_norm(str(w.get("who"))), _refs(str(w.get("what"))))] = w
+        waits = list(told.values())[-PAGE_WAITS:]
     if waits:
         lines += [
             "",
             "Waiting on people outside the team (the lead carries these; nobody stops for them):",
-            *[f"- {w.get('who')}: {w.get('what')}" for w in waits[:6]],
+            *[
+                f"- {w.get('who')}: {w.get('what') if full else _short(w.get('what'), PAGE_FOUND)}"
+                for w in waits[:6]
+            ],
         ]
     later = [str(x) for x in record.get("later") or []]
     if later and not record.get("ready"):
@@ -744,25 +925,47 @@ def review_prompt(
     numbers: str = "",
     said: str = "",
     holds: str = "",
+    asked: str = "",
+    issuer: str = "",
+    amendable: str = "",
 ) -> str:
     """The steering ask: what was found, what each member did, what now.
     ``said`` is how the last stand-up closed, when one was held since;
-    ``holds`` is what the team's page says it holds and does not.
+    ``holds`` is what the team's page says it holds and does not;
+    ``asked`` is what whoever set the mission (``issuer``) has asked for
+    since, and ``amendable`` the conditions of the mission the lead may
+    word again when one of them asks for what the setter has said to stop.
+
+    Steering without the setter's words in front of her, a lead put four
+    days of her team's work into delivering a notification he had told
+    them to drop, and none into the home page he had raised five times
+    (Mini-2, 3 to 7 Dec 2026).
 
     Steering without that page in front of her, a lead told two members to
     submit the form themselves, promised to set a mail key in a host she had
     no access to, and said nothing of the six faults her team had found in
     the hour before (Mini-2, 3 Dec 2026)."""
+    from cortiva.core import asks as _as
+
     did = "\n".join(
         f"- {aid}: " + ("; ".join(f'"{d[:110]}"' for d in finished.get(aid) or []) or "nothing")
         for aid, _name, _role in team
     )
+    who = issuer or "whoever set the mission"
+    asked_lines, asked_rule = _as.answer_lines(who), _as.answer_rule(who)
     parts = [
         _mission_line(mission),
         f"Your team:\n{_team_listed(team)}",
         page(record),
-        f"What each member finished since you last looked:\n{did}",
     ]
+    if asked.strip():
+        parts.append(asked.strip())
+    if amendable.strip():
+        parts.append(
+            "Conditions of the mission that your team proves, as they are worded "
+            f"now:\n{amendable.strip()}"
+        )
+    parts.append(f"What each member finished since you last looked:\n{did}")
     if holds.strip():
         parts.append(
             f"What your team holds today, and what it does not:\n{holds.strip()}\n"
@@ -782,7 +985,8 @@ def review_prompt(
         "Answer on these lines and nothing else:\n"
         "READY: <YES if everything your business owns on this way is in good enough order "
         "that more brought to it would not be lost; otherwise NO>\n"
-        "FOCUS: <the number of the stage that most needs work now>\n"
+        "FOCUS: <the number of the stage where your team's own work will now do most; a "
+        "stage whose faults all wait on someone outside the team is not it>\n"
         "WHY: <one sentence, from what was found>\n"
         "TELL: <member> | <what they do next and why it comes first, in a sentence or two>\n"
         "CHECK: <member> | <stage number> | <a check not yet made, or worth making again "
@@ -790,7 +994,15 @@ def review_prompt(
         "WAITS: <who outside the team> | <what only they can do>\n"
         "OWN: <stage number> | <the member who does it> | <something the team can do "
         "itself, waiting on nobody, that makes that stage do better>\n"
-        "SAY: <where the mission stands, in two sentences, for the person who set it: only "
+        + (asked_lines if asked.strip() else "")
+        + (
+            f"AMEND: <the id of a condition above> | <that condition worded again in a "
+            f"full sentence, without what {issuer or 'whoever set the mission'} has said "
+            "to stop>\n"
+            if asked.strip() and amendable.strip()
+            else ""
+        )
+        + "SAY: <where the mission stands, in two sentences, for the person who set it: only "
         "what was found above, with its figures>\n"
         "Give a TELL line only for a member who should change what they are doing, and a "
         "CHECK line only where one is needed. Every TELL is something that member can do "
@@ -801,7 +1013,7 @@ def review_prompt(
         "beside it; a team with nothing to do but wait has not looked hard enough. An OWN "
         "with nobody's name on it is done by nobody. A stage whose reading nobody has "
         "yet taken gets a CHECK that takes it: how much reaches that stage today, of "
-        "what kind and from where."
+        "what kind and from where." + (f" {asked_rule}" if asked.strip() else "")
     )
     return "\n\n".join(parts)
 
@@ -816,6 +1028,8 @@ def parse_review(answer: str) -> dict[str, Any]:
         "waits": [],
         "own": [],
         "own_by": [],
+        "asked": [],
+        "amend": [],
         "say": "",
     }
     for key, said in _lines(answer):
@@ -851,6 +1065,13 @@ def parse_review(answer: str) -> dict[str, Any]:
                 out["own"].append((int(m.group(0)), " ".join(text.split())[:240]))
                 if doer:
                     out["own_by"].append((doer, int(m.group(0)), " ".join(text.split())[:240]))
+        elif key == "ASKED":
+            out["asked"].append(said[:500])
+        elif key == "AMEND":
+            cid, bar, text = said.partition("|")
+            cid = cid.strip().strip("<>`'\" ")
+            if bar and cid and len(text.strip()) >= 20:
+                out["amend"].append((cid, " ".join(text.split())[:400]))
         elif key == "CHECK":
             bits = [b.strip() for b in said.split("|")]
             if len(bits) >= 3:
@@ -1021,9 +1242,9 @@ def keep_for_later(agents_dir: Path, mission_id: str, idea: str) -> bool:
     return True
 
 
-def context_block(record: dict[str, Any], agent_id: str) -> str:
+def context_block(record: dict[str, Any], agent_id: str, *, full: bool = False) -> str:
     """The way to the end, for a member's context, with what is theirs."""
-    text = page(record, for_member=agent_id)
+    text = page(record, for_member=agent_id, full=full)
     if record.get("say") and agent_id == str(record.get("lead")):
         text += (
             "\n\nWhere you last said the mission stands, from what was found: "

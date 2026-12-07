@@ -1,0 +1,431 @@
+"""What the one who set a mission has asked for since: read from what they
+write to the team, kept until it can be seen, and put in front of the lead."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+from cortiva.core import asks
+from cortiva.core import missions as ms
+from cortiva.core import stages as st
+from cortiva.core.agent import TaskQueue, plan_in_view
+
+OWNER = "olu@shops.example"
+MISSION = {
+    "mission_id": "m-1",
+    "title": "Books closed each month",
+    "intent": "The owner can rely on the month's accounts by the fifth working day.",
+    "why": "The owner decides what to spend from them.",
+    "issued_by": {"name": "Olu", "role": "owner"},
+    "issued_at": "2026-11-01T09:00:00+00:00",
+    "team": ["lead", "ana", "ben"],
+    "owner": "lead",
+    "status": "active",
+    "end_state": [
+        {
+            "id": "summary",
+            "describe": "The owner is sent a summary of the books by email every week",
+            "check": {"type": "team"},
+        }
+    ],
+}
+T0 = datetime(2026, 12, 3, 9, 0, tzinfo=UTC)
+
+
+def _mail(root: Path, member: str, name: str, at: str, subject: str, text: str, frm: str = OWNER):
+    box = root / member / "inbox" / "read"
+    box.mkdir(parents=True, exist_ok=True)
+    (box / f"{name}.json").write_text(
+        json.dumps({"from": f"Olu <{frm}>", "received_at": at, "subject": subject, "text": text})
+    )
+
+
+def test_only_what_they_wrote_this_time_is_read() -> None:
+    text = (
+        "Ana,\n\nI would have thought the supplier statements came first.\n\nOlu\n\n"
+        "Olu Adeyemi\nTel: +44 7700 900123\n\n"
+        "On Mon, Dec 7, 2026 at 8:29 AM <ana@books.example>\nwrote:\n"
+        "> We propose a new dashboard for the owner.\n> It would take a week.\n"
+    )
+    words = asks.own_words(text)
+    assert words.startswith("Ana,") and "supplier statements came first" in words
+    # The thread quoted below is the team's, and how to reach them is nobody's to pass on.
+    assert "dashboard" not in words and "7700" not in words and "Adeyemi" not in words
+    assert asks.own_words("> only a quote") == ""
+
+
+def test_what_the_setter_wrote_is_gathered_once_from_everyone_they_wrote_to(
+    tmp_path: Path,
+) -> None:
+    said = "I would have thought the supplier statements came first."
+    _mail(tmp_path, "ana", "a1", "2026-11-20T08:00:00+00:00", "Re: Month end", said)
+    _mail(tmp_path, "lead", "l1", "2026-11-20T08:00:05+00:00", "Re: Month end", said)
+    _mail(tmp_path, "ben", "b1", "2026-11-21T08:00:00+00:00", "Re: Weekly summary", "Drop it.....")
+    _mail(tmp_path, "ben", "b0", "2026-10-01T08:00:00+00:00", "Re: Hello", "Before the mission.")
+    _mail(
+        tmp_path, "ben", "b2", "2026-11-22T08:00:00+00:00", "Re: Hi", "From a colleague.", "x@y.z"
+    )
+
+    mail = asks.messages(tmp_path, ["lead", "ana", "ben"], {OWNER}, since=str(MISSION["issued_at"]))
+
+    assert [m["subject"] for m in mail] == ["Re: Month end", "Re: Weekly summary"]
+    assert sorted(mail[0]["to"]) == ["ana", "lead"]
+    assert asks.messages(tmp_path, ["lead", "ana", "ben"], set()) == []
+
+
+def test_each_message_is_read_alone_and_a_repeat_is_counted_not_listed_twice(
+    tmp_path: Path,
+) -> None:
+    put: list[str] = []
+
+    async def ask(prompt: str) -> str:
+        put.append(prompt)
+        if "Is that one of the things in the list" in prompt:
+            return "SAME 1" if "statements" in prompt.split("Now Olu has asked for:")[1] else "NEW"
+        wrote = prompt.split('"""')[1]
+        if "came first" in wrote:
+            return "WANTS: every supplier statement on file before anything else is done\n"
+        if "still waiting" in wrote:
+            return "- **WANTS:** the supplier statements, which are still missing\n"
+        if "Drop it" in wrote:
+            return "STOP: sending the owner the weekly summary by email\nWANTS: none\n"
+        return "NOTHING: YES\n"
+
+    def read(n: int, at: str, subject: str, words: str) -> list[dict]:
+        message = {"key": f"k{n}", "at": at, "to": ["ana"], "subject": subject, "words": words}
+        items = asyncio.run(asks.read(ask, "Olu", message, asks.of(tmp_path, "m-1"), "Books"))
+        return asks.record_read(tmp_path, "m-1", message, items, now=T0)
+
+    first = read(
+        1, "2026-11-20T08:00:00+00:00", "Re: Month end", "I thought statements came first."
+    )
+    assert [(a["n"], a["kind"], a["state"]) for a in first] == [(1, asks.WANTS, asks.OPEN)]
+    # Read on its own: what had been asked before is not in the first question.
+    assert "has asked a team for these things" not in put[0]
+    assert read(2, "2026-11-21T08:00:00+00:00", "Re: Thanks", "Thanks, that works.") == []
+    stop = read(3, "2026-11-22T08:00:00+00:00", "Re: Weekly summary", "No need. Drop it.")
+    assert [(a["n"], a["kind"]) for a in stop] == [(2, asks.STOP)]
+
+    # The team says it is there; the setter asks again, so it is not.
+    asks.answer(tmp_path, "m-1", 1, asks.SEEN, "the statements folder", now=T0)
+    again = read(4, "2026-11-25T08:00:00+00:00", "Re: Month end", "I am still waiting for them.")
+    record = asks.of(tmp_path, "m-1")
+    assert [a["n"] for a in again] == [1] and len(record["asks"]) == 2
+    one = asks.ask_of(record, 1)
+    assert one is not None and one["state"] == asks.OPEN and len(one["again"]) == 1
+    assert len(record["read"]) == 4 and record["asked_at"]
+
+    shown = asks.block(record, "Olu", on={1: "ana is to see to it (check 1.2, not looked at yet)"})
+    assert "What Olu, who set this mission, has asked for since" in shown
+    assert "asked 2 times" in shown and "ana is to see to it (check 1.2" in shown
+    assert "2. WANTS STOPPED" in shown and "nobody is on it" in shown
+    assert "A reply is not the thing asked for" in shown
+    # A member is shown only what still stands.
+    asks.answer(tmp_path, "m-1", 2, asks.STOPPED, "3.1", now=T0)
+    brief = asks.block(asks.of(tmp_path, "m-1"), "Olu", brief=True)
+    assert "1. WANTS" in brief and "WANTS STOPPED" not in brief
+
+
+def test_how_a_lead_answers_what_was_asked_for() -> None:
+    got = asks.parse_answers(
+        ["1 | Ana (Bookkeeper) | 2", "2 | STOPPED | checks 3.1 and 3.4", "3 | SEEN | /statements"]
+    )
+    assert got == [
+        (1, "Ana", "2"),
+        (2, "STOPPED", "checks 3.1 and 3.4"),
+        (3, "SEEN", "/statements"),
+    ]
+    assert asks.refs("checks 3.1 and 3.14, not 12") == [(3, 1), (3, 14)]
+    wording = asks.check_wording(
+        {"what": "statements first", "said": "I thought they came first.", "at": "2026-11-20"},
+        "Olu",
+    )
+    assert wording.startswith("Olu asked for this (20 Nov): statements first.")
+    assert "Is it there to be seen on the real thing" in wording
+
+
+def _record() -> dict:
+    return st.lay_out(
+        MISSION,
+        "lead",
+        "The owner reads accounts she can rely on",
+        [
+            ("Documents reach the business", False, "count", "NOT KNOWN", ["all arrive"], []),
+            ("Each is entered and coded", True, "share", "NOT KNOWN", ["codes match"], []),
+            ("The owner is told", True, "sent", "NOT KNOWN", ["summary sent", "summary read"], []),
+        ],
+        now=T0,
+    )
+
+
+def test_an_ask_is_steered_on_at_once_and_seen_to_as_a_check_on_the_way(tmp_path: Path) -> None:
+    record = _record()
+    record["reviewed_at"] = T0.isoformat()
+    assert not st.review_due(record, now=T0)
+    assert st.review_due(record, now=T0, asked_at="2026-12-03T09:05:00+00:00")
+    assert not st.review_due(record, now=T0, asked_at="2026-12-02T09:05:00+00:00")
+
+    team = [("lead", "Lena", "Lead"), ("ana", "Ana", "Bookkeeper")]
+    plain = st.review_prompt(MISSION, record, team, {})
+    assert "ASKED:" not in plain and "AMEND:" not in plain
+    asked = st.review_prompt(
+        MISSION,
+        record,
+        team,
+        {},
+        asked="## 📣 What Olu, who set this mission, has asked for since\n1. WANTS ...",
+        issuer="Olu",
+        amendable="- summary: The owner is sent a summary every week",
+    )
+    assert "What Olu, who set this mission, has asked for since" in asked
+    assert "ASKED: <the number of something Olu wants> | <the member who sees to it>" in asked
+    assert "AMEND: <the id of a condition above>" in asked
+    assert "is not kept for later" in asked
+    assert "a stage whose faults all wait on someone outside the team is not it" in asked
+
+    review = st.parse_review(
+        "READY: NO\nFOCUS: 2\nASKED: 1 | Ana | 2\nASKED: 2 | STOPPED | 3.1, 3.2\n"
+        "AMEND: summary | The owner can read the month's figures whenever she looks.\n"
+    )
+    assert review["asked"] == ["1 | Ana | 2", "2 | STOPPED | 3.1, 3.2"]
+    assert review["amend"] == [
+        ("summary", "The owner can read the month's figures whenever she looks.")
+    ]
+
+    # One check stands for one ask, however often the lead names it.
+    made = st.add_check(
+        record, 2, "Olu asked for this: statements first. Is it there?", "ana", ask=1
+    )
+    same = st.add_check(record, 3, "Olu asked for this, worded otherwise", "lead", ask=1)
+    assert made is same and made["ask"] == 1 and made["who"] == "lead"
+    assert st.ask_checks(record) == {1: "lead is to see to it (check 2.2, not looked at yet)"}
+    assert "Whoever set the mission asked for this themselves" in st.check_text(record, 2, 2)
+    assert "asked for this themselves" not in st.check_text(record, 2, 1)
+
+    st.save(tmp_path, {"m-1": record})
+    st.record_found(tmp_path, "m-1", 3, 1, "ana", order="not-in-order", found="x" * 40, now=T0)
+    st.add_wait(tmp_path, "m-1", "the owner", "the mail key", by="ana", n=3, k=1, now=T0)
+    st.add_wait(tmp_path, "m-1", "someone outside", "a key nobody holds", by="ben", now=T0)
+    done = st.set_aside(tmp_path, "m-1", [(3, 1), (3, 2), (9, 9)], "Olu said to stop it", now=T0)
+    assert done == [(3, 1), (3, 2)]
+    kept = st.of(tmp_path, "m-1")
+    assert kept is not None and st.counts(kept)[2] == 0 and kept["waits"] == []
+    assert "In order, or set aside: 3.1 (set aside), 3.2 (set aside)" in st.page(kept)
+    assert "set aside, no more work goes to it: Olu said to stop it" in st.page(kept, full=True)
+
+
+def test_every_member_is_shown_what_was_asked_for_with_the_mission() -> None:
+    state = {"m-1": {"met": 0, "checked_at": T0.isoformat(), "conditions": {}}}
+    plain = ms.context_block([MISSION], state, now=T0)
+    assert "Work that moves no condition is not work on this mission." in plain
+    shown = ms.context_block(
+        [MISSION], state, now=T0, asked={"m-1": "## 📣 What Olu has asked for\n1. WANTS x"}
+    )
+    assert "1. WANTS x" in shown
+    assert "what Olu has asked for above and nobody is on, or whatever moves the first ❌" in shown
+    assert "Work that moves no condition" not in shown
+
+
+def _fabric(tmp_path: Path, answers: dict[str, str], reads: dict[str, str]):
+    from cortiva.core.fabric import Fabric
+
+    fab = Fabric.__new__(Fabric)
+    fab.agents_dir = tmp_path
+    fab.agents = {
+        n: SimpleNamespace(id=n, directory=tmp_path / n, task_queue=TaskQueue(tasks=[]))
+        for n in ("lead", "ana", "ben")
+    }
+    (tmp_path / ".missions.json").write_text(json.dumps([MISSION]))
+    (tmp_path / ".email_meta.json").write_text(json.dumps({"contacts": [{"address": OWNER}]}))
+    fab._load_directory_cards = lambda: [
+        {"id": "lead", "first": "Lena", "role": "Lead"},
+        {"id": "ana", "first": "Ana", "role": "Bookkeeper"},
+        {"id": "ben", "first": "Ben", "role": "Clerk"},
+    ]
+    fab._emit = lambda *a, **k: None
+    asked: list[str] = []
+
+    async def ponder(agent, prompt: str, system: str, *, quick: bool = False) -> str:
+        asked.append(prompt)
+        return next((a for needle, a in answers.items() if needle in prompt), "")
+
+    async def reader(prompt: str) -> str:
+        if "Is that one of the things in the list" in prompt:
+            return "NEW"
+        wrote = prompt.split('"""')[1]
+        return next((a for needle, a in reads.items() if needle in wrote), "NOTHING: YES")
+
+    fab._ponder_as = ponder
+    fab._asks_reader = lambda lead: reader
+    return fab, asked
+
+
+def test_what_the_setter_asks_for_becomes_a_members_work_and_what_they_stop_is_stopped(
+    tmp_path: Path,
+) -> None:
+    steer = (
+        "READY: NO\nFOCUS: 3\nWHY: The summary is not sent.\n"
+        "ASKED: 1 | Ana | 1\n"
+        "ASKED: 2 | STOPPED | 3.1, 3.2\n"
+        "AMEND: summary | The owner can read the month's figures herself whenever she looks.\n"
+        "SAY: Statements are being gathered; the weekly summary is stopped.\n"
+    )
+    fab, asked = _fabric(
+        tmp_path,
+        {"You steer.": steer},
+        {
+            "came first": "WANTS: every supplier statement on file before anything else",
+            "Drop it": "STOP: sending the owner the weekly summary by email",
+        },
+    )
+    lead = fab.agents["lead"]
+    mission = ms.load(tmp_path)[0]
+    record = _record()
+    record["reviewed_at"] = datetime.now(UTC).isoformat()
+    st.save(tmp_path, {"m-1": record})
+    _mail(
+        tmp_path,
+        "ana",
+        "a1",
+        "2026-11-20T08:00:00+00:00",
+        "Re: Month end",
+        "I would have thought the supplier statements came first.",
+    )
+    _mail(tmp_path, "ben", "b1", "2026-11-22T08:00:00+00:00", "Re: Weekly summary", "Drop it.....")
+    _mail(tmp_path, "ben", "b2", "2026-11-23T08:00:00+00:00", "Re: Thanks", "Thank you, Ben.")
+
+    assert asyncio.run(fab._read_asks(lead, mission)) == 0
+    ledger = asks.of(tmp_path, "m-1")
+    assert [(a["n"], a["kind"]) for a in ledger["asks"]] == [(1, asks.WANTS), (2, asks.STOP)]
+    # Read once: a second pass asks nothing of the reader.
+    assert asyncio.run(fab._read_asks(lead, mission)) == 0 and len(ledger["read"]) == 3
+    live = st.of(tmp_path, "m-1")
+    assert live is not None and st.review_due(live, asked_at=ledger["asked_at"])
+    # Every member has it in front of them with the mission, in few words.
+    assert "1. WANTS" in fab._asks_block(mission, brief=True)
+
+    asyncio.run(fab._steer_stages(lead, mission))
+
+    steering = next(q for q in asked if "You steer." in q)
+    assert "What Olu, who set this mission, has asked for since" in steering
+    assert "I would have thought the supplier statements came first." in steering
+    assert "- summary: The owner is sent a summary of the books by email every week" in steering
+    live = st.of(tmp_path, "m-1")
+    assert live is not None
+    # What Olu wants is Ana's to see to, as a check on the way.
+    seeing = st.check_of(live, 1, 2)
+    assert seeing is not None and seeing["ask"] == 1 and seeing["who"] == "ana"
+    assert "Olu asked for this (20 Nov)" in seeing["check"]
+    assert fab._place_checks(mission, live) >= 1
+    mine = [t.description for t in fab.agents["ana"].task_queue.tasks]
+    assert any(m.startswith("Check what is already there 1.2: Olu asked for this") for m in mine)
+    # What Olu said to stop gets no more work, and the condition that asked for it is reworded.
+    assert [c["order"] for c in live["stages"][2]["checks"]] == ["set aside", "set aside"]
+    ledger = asks.of(tmp_path, "m-1")
+    assert asks.ask_of(ledger, 2)["state"] == asks.STOPPED
+    cond = ms.load(tmp_path)[0]["end_state"][0]
+    assert cond["describe"].startswith("The owner can read the month's figures herself")
+    assert cond["amended"][0]["by"] == "lead" and "sent a summary" in cond["amended"][0]["was"]
+    assert "ana is to see to it (check 1.2" in fab._asks_block(mission)
+
+    # Ana looks, puts it right, and says it is there: the ask is answered by that, not a reply.
+    fab._chat_whoami = lambda token: ("ana", "s")
+    said = asyncio.run(
+        fab._ipc_stage_found(
+            token="t",
+            stage=1,
+            check=2,
+            order="in-order",
+            found="All 31 supplier statements for November are in /statements, listed by supplier",
+        )
+    )
+    assert said["ok"]
+    one = asks.ask_of(asks.of(tmp_path, "m-1"), 1)
+    assert one["state"] == asks.SEEN and "All 31 supplier statements" in one["where"]
+
+
+def test_a_mind_is_shown_what_is_open_on_its_list_not_everything_it_ever_finished(
+    tmp_path: Path,
+) -> None:
+    done = [
+        f"- [x] Finished piece of work number {i} " + "and how it went " * 20 for i in range(400)
+    ]
+    plan = "\n".join(
+        [
+            "# ana — Plan",
+            "",
+            *done[:200],
+            "- [ ] **[CRITICAL]** Check what is already there 2.1: codes match " + "x" * 900,
+            "  - [x] the first half",
+            "  - [ ] the second half",
+            "- [ ] Reply to the owner *(skipped)*",
+            *done[200:],
+            "- [ ] Match the 14 bank lines",
+            "",
+            "## Exceptions",
+            "",
+            "- something: went wrong",
+        ]
+    )
+    assert len(plan) > 100_000
+
+    view = plan_in_view(plan)
+
+    assert len(view) < 2500
+    assert view.startswith("# ana — Plan")
+    assert "Check what is already there 2.1: codes match" in view
+    assert "x" * 300 in view and "x" * 500 not in view
+    assert "  - [ ] the second half" in view and "the first half" not in view
+    assert "- [ ] Match the 14 bank lines" in view
+    assert "Last closed (396 earlier ones are in your record of work done):" in view
+    assert "Finished piece of work number 399" in view and "number 12 " not in view
+    assert "## Exceptions" in view and "something: went wrong" in view
+    assert plan_in_view("# ben — Plan\n\n- [x] one\n").count("(nothing open)") == 1
+    # Not a checklist: nothing to tell open from closed by, so it is only kept short.
+    prose = "Today I will reconcile the bank.\n" * 400
+    assert len(plan_in_view(prose)) < 6100
+
+    from cortiva.core.agent import Agent
+
+    agent = Agent(id="ana", directory=tmp_path / "ana")
+    agent.ensure_workspace()
+    agent.write_identity("plan", plan)
+    # The whole file is still what the queue is kept in; the mind gets the view.
+    assert agent.read_identity("plan").strip() == plan.strip()
+    assert agent.read_all_identity()["plan"] == view == agent.plan_in_view()
+
+
+def test_the_page_stays_short_however_long_the_way_has_been_walked(tmp_path: Path) -> None:
+    record = _record()
+    for i in range(40):
+        st.add_check(record, 2, f"a further look at the coding, number {i}", "ana")
+    st.save(tmp_path, {"m-1": record})
+    for k in range(1, 42):
+        st.record_found(
+            tmp_path,
+            "m-1",
+            2,
+            k,
+            "ana" if k % 2 else "ben",
+            order="not-in-order" if k > 3 else "in-order",
+            found=f"finding {k}: " + "the same thing seen again " * 30,
+            now=datetime(2026, 12, 3, 9, k, tzinfo=UTC),
+        )
+        st.note_need(tmp_path, "m-1", 2, k, "ben", f"approve change {1000 + k}", "ana", now=T0)
+    kept = st.of(tmp_path, "m-1")
+    assert kept is not None
+
+    whole, held = st.page(kept, full=True), st.page(kept)
+    theirs = st.page(kept, for_member="ana")
+
+    assert len(whole) > 30_000 and len(held) < 6000 and len(theirs) < 9000
+    assert "In order, or set aside: 2.1, 2.2, 2.3" in held
+    assert "Not in order when last looked at, further back" in held and "2.4, 2.5" in held
+    # The latest faults are told in a line each; a member's own are theirs to read.
+    assert "finding 41:" in held and "finding 20:" not in held
+    assert theirs.count("NOT IN ORDER") > held.count("NOT IN ORDER")
+    assert ("finding 41: " + "the same thing seen again " * 30).strip() in whole

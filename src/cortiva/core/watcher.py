@@ -69,6 +69,29 @@ def config(home: Path | None = None) -> dict[str, str]:
     return {"url": str(data["url"]).rstrip("/"), "model": str(data.get("model") or "")}
 
 
+# A small model's server can stop answering and go on listening: one ran
+# out of memory, its generation thread died, and it gave an error to every
+# question for a day and a half, some 2,600 of them, each written to the log
+# and none acted on (Mini-2, 6-7 Dec 2026). After this many unanswered
+# questions running, the command written beside its address is run.
+RESTART_AFTER = 5
+RESTART_EVERY_S = 600.0
+
+
+def restart_command(home: Path | None = None) -> list[str]:
+    """The command that brings the small model's server back, where one is
+    written beside its address (``"restart": [...]``); [] when none is."""
+    path = (home or Path.home() / ".cortiva") / CONFIG_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    cmd = data.get("restart") if isinstance(data, dict) else None
+    if not isinstance(cmd, list) or not cmd or not all(isinstance(c, str) and c for c in cmd):
+        return []
+    return list(cmd)
+
+
 def http_ask(cfg: dict[str, str], *, timeout: float = 45.0) -> Ask:
     """An ``ask`` that puts one question to an OpenAI-compatible server."""
 

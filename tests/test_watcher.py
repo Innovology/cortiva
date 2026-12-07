@@ -271,3 +271,48 @@ async def test_the_same_work_under_new_words_is_known_as_already_reported_done(
     assert (
         await wa.reported_done(other, wa.load(tmp_path)[0], "Review PR #9", "review pr 9") is None
     )
+
+
+def test_the_command_that_brings_the_small_model_back_is_read_from_beside_its_address(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    assert wa.restart_command(tmp_path) == []
+    (tmp_path / wa.CONFIG_FILE).write_text(json.dumps({"url": "http://127.0.0.1:9101/v1"}))
+    assert wa.restart_command(tmp_path) == []
+    (tmp_path / wa.CONFIG_FILE).write_text(
+        json.dumps({"url": "http://127.0.0.1:9101/v1", "restart": ["svc", "restart", "small"]})
+    )
+    assert wa.restart_command(tmp_path) == ["svc", "restart", "small"]
+    # A command is a list of words; anything else is not run.
+    (tmp_path / wa.CONFIG_FILE).write_text(json.dumps({"url": "http://x", "restart": "rm -rf /"}))
+    assert wa.restart_command(tmp_path) == []
+
+
+async def test_a_small_model_that_stops_answering_is_brought_back_once_in_a_while(
+    monkeypatch,
+) -> None:
+    import subprocess
+    from types import SimpleNamespace
+
+    from cortiva.core.fabric import Fabric
+
+    ran: list[list[str]] = []
+    monkeypatch.setattr(wa, "config", lambda home=None: {"url": "http://127.0.0.1:9101/v1"})
+    monkeypatch.setattr(wa, "restart_command", lambda home=None: ["svc", "restart", "small"])
+    monkeypatch.setattr(
+        subprocess, "run", lambda cmd, **kw: ran.append(list(cmd)) or SimpleNamespace(returncode=0)
+    )
+    fab = Fabric.__new__(Fabric)
+    fab._watcher_failed = 7
+
+    assert await fab._restart_small_model() is True
+    assert ran == [["svc", "restart", "small"]] and fab._watcher_failed == 0
+    # Not again straight away, however many more go unanswered.
+    fab._watcher_failed = 9
+    assert await fab._restart_small_model() is False and len(ran) == 1
+    # Where no command is written down, nothing is run.
+    monkeypatch.setattr(wa, "restart_command", lambda home=None: [])
+    fab._watcher_restarted_at = -1e9
+    assert await fab._restart_small_model() is False and len(ran) == 1

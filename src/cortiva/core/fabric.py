@@ -6847,7 +6847,7 @@ class Fabric:
         resp = str(identity.get("responsibilities", "")).strip()
         if resp:
             base.append("## Your Responsibilities\n" + resp[:1500])
-        plan = agent.read_identity("plan").strip()
+        plan = agent.plan_in_view().strip()
         base.append("## Your current checklist\n" + (plan or "(empty)"))
         # The mission stands over the checklist in every ask, in its short
         # form: this is the ask that decides what the agent does next.
@@ -9164,7 +9164,7 @@ class Fabric:
         except Exception:
             logger.debug("all-hands: no commitments for %s", agent.id, exc_info=True)
         parts += [b for b in blocks if b]
-        plan = agent.read_identity("plan").strip()
+        plan = agent.plan_in_view().strip()
         if plan:
             parts.append("## Your current checklist\n" + plan[:1500])
         said = _ah.transcript(record, names)
@@ -9852,11 +9852,53 @@ class Fabric:
                             logger.info("Watcher: %s — a one-off: %s", agent.id, h["kind"][:80])
                     if changed:
                         _wa.write_markdown(agent.directory)
+                    self._watcher_failed = 0
                 except Exception as exc:  # noqa: BLE001
                     # Left unread, so it is thought about again next time.
-                    logger.warning("Watcher: could not think for %s: %s", agent.id, exc)
+                    failed = self.__dict__.get("_watcher_failed", 0) + 1
+                    self._watcher_failed = failed
+                    if failed <= _wa.RESTART_AFTER or failed % 50 == 0:
+                        logger.warning(
+                            "Watcher: could not think for %s (%d running): %s",
+                            agent.id,
+                            failed,
+                            exc,
+                        )
+            if self.__dict__.get("_watcher_failed", 0) >= _wa.RESTART_AFTER:
+                await self._restart_small_model()
 
         self._watcher_task = asyncio.create_task(_run())
+
+    async def _restart_small_model(self) -> bool:
+        """Bring the small model's server back when it has stopped
+        answering: the command written beside its address, run at most
+        once in a while. True when it was run."""
+        import subprocess
+
+        from cortiva.core import watcher as _wa
+
+        cmd = _wa.restart_command() if _wa.config() else []
+        now = time.monotonic()
+        if not cmd or now - self.__dict__.get("_watcher_restarted_at", -1e9) < _wa.RESTART_EVERY_S:
+            return False
+        self._watcher_restarted_at = now
+        failed = self.__dict__.get("_watcher_failed", 0)
+        try:
+            done = await asyncio.to_thread(
+                subprocess.run, cmd, capture_output=True, timeout=60, check=False
+            )
+            logger.warning(
+                "Watcher: the small model had not answered %d times running; ran its "
+                "restart (%s), which ended %s",
+                failed,
+                " ".join(cmd)[:120],
+                done.returncode,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Watcher: could not restart the small model: %s", exc)
+            return False
+        self._watcher_failed = 0
+        return True
 
     # ------------------------------------------------------------------
     # The way to a mission's end (see cortiva.core.stages)
@@ -9959,12 +10001,12 @@ class Fabric:
                 return m, record
         return None
 
-    def _stages_context(self, agent: Agent) -> str:
+    def _stages_context(self, agent: Agent, *, full: bool = False) -> str:
         from cortiva.core import stages as _st
 
         try:
             got = self._stages_record_for(agent)
-            return _st.context_block(got[1], agent.id) if got else ""
+            return _st.context_block(got[1], agent.id, full=full) if got else ""
         except Exception:
             logger.debug("stages context failed for %s", agent.id, exc_info=True)
             return ""
@@ -10063,6 +10105,7 @@ class Fabric:
         team's checks of it moving, and have the lead steer from what the
         team found. The asks are pondered, minutes each; the heartbeat
         never waits for them."""
+        from cortiva.core import asks as _as
         from cortiva.core import missions as _ms
         from cortiva.core import stages as _st
 
@@ -10099,7 +10142,15 @@ class Fabric:
                         tried[mid] = time.time()
                         await self._lay_out_stages(lead, m)
                         continue
-                    if _st.review_due(record):
+                    # What whoever set the mission has written is read
+                    # first; the lead steers once all of it has been.
+                    try:
+                        unread = await self._read_asks(lead, m)
+                    except Exception:
+                        logger.exception("could not read what was asked for %s", mid)
+                        unread = 0
+                    asked_at = str(_as.of(self.agents_dir, mid).get("asked_at") or "")
+                    if not unread and _st.review_due(record, asked_at=asked_at):
                         await self._steer_stages(lead, m)
                         record = _st.of(self.agents_dir, mid) or record
                     self._place_checks(m, record)
@@ -10110,6 +10161,116 @@ class Fabric:
             self._stages_task = asyncio.get_running_loop().create_task(_run())
         except RuntimeError:
             logger.debug("no running loop for stages", exc_info=True)
+
+    def _mission_setter(self, mission: dict[str, Any]) -> tuple[str, set[str]]:
+        """(name, addresses) of whoever set a mission: the address written
+        on it, otherwise the people this node knows as its founders."""
+        from cortiva.core import missions as _ms
+
+        by = mission.get("issued_by")
+        named = str(by.get("address") or "") if isinstance(by, dict) else ""
+        addresses = {named.strip().lower()} if "@" in named else set()
+        if not addresses:
+            for c in self._email_meta().get("contacts") or []:
+                m = re.search(r"[\w.+-]+@[\w.-]+", str(c.get("address") or ""))
+                if m:
+                    addresses.add(m.group(0).lower())
+        return _ms.issuer(mission), addresses
+
+    def _asks_block(self, mission: dict[str, Any], *, brief: bool = False) -> str:
+        """What whoever set a mission has asked for since, with who is
+        seeing to each. '' when they have asked for nothing."""
+        from cortiva.core import asks as _as
+        from cortiva.core import stages as _st
+
+        try:
+            mid = str(mission["mission_id"])
+            record = _as.of(self.agents_dir, mid)
+            if not record.get("asks"):
+                return ""
+            way = _st.of(self.agents_dir, mid) or {}
+            return _as.block(
+                record, self._mission_setter(mission)[0], on=_st.ask_checks(way), brief=brief
+            )
+        except Exception:
+            logger.debug("could not say what was asked for", exc_info=True)
+            return ""
+
+    def _asks_reader(self, lead: Agent) -> Any:
+        """One small question about one message, answered by the lead's own
+        model without deliberating. A smaller model made a thing to stop
+        out of most messages and read some backwards (Mini-2, 7 Dec 2026)."""
+
+        async def ask(prompt: str) -> str:
+            self._meter_model_call(lead, "asks")
+            response = await self.consciousness.think(
+                agent_id=lead.id,
+                context="",
+                prompt=prompt,
+                priority=Priority.LOW,
+                max_tokens=400,
+                metadata={"call_type": "asks", "quick": True},
+            )
+            return str(getattr(response, "content", "") or "")
+
+        return ask
+
+    async def _read_asks(self, lead: Agent, mission: dict[str, Any]) -> int:
+        """Read what whoever set the mission has written to its team and
+        nobody has yet read for what it asks: a few messages a pass.
+        Returns how many are still to be read."""
+        from cortiva.core import asks as _as
+
+        mid = str(mission["mission_id"])
+        issuer, addresses = self._mission_setter(mission)
+        team = [aid for aid, _, _ in self._mission_team(mission)]
+        mail = _as.messages(
+            self.agents_dir, team, addresses, since=str(mission.get("issued_at") or "")
+        )
+        waiting = _as.unread(_as.of(self.agents_dir, mid), mail)
+        if not waiting:
+            return 0
+        ask = self._asks_reader(lead)
+        title = str(mission.get("title") or "")
+        for message in waiting[: _as.READ_AT_ONCE]:
+            try:
+                items = await _as.read(ask, issuer, message, _as.of(self.agents_dir, mid), title)
+            except Exception:
+                # The reader is not answering: the message stays unread.
+                logger.warning(
+                    "Asked: could not read what %s wrote on %s",
+                    issuer,
+                    str(message.get("at"))[:16],
+                    exc_info=True,
+                )
+                break
+            for a in _as.record_read(self.agents_dir, mid, message, items):
+                times = 1 + len(a.get("again") or [])
+                logger.info(
+                    "Asked: %s %s%s (wrote to %s, %s): %s",
+                    issuer,
+                    "wants" if a.get("kind") == _as.WANTS else "wants stopped",
+                    f", for the {times}th time" if times > 1 else "",
+                    ", ".join(message.get("to") or []),
+                    str(message.get("at"))[:16],
+                    str(a.get("what"))[:200],
+                )
+        return len(_as.unread(_as.of(self.agents_dir, mid), mail))
+
+    def _amendable_conditions(self, mission: dict[str, Any]) -> str:
+        """The conditions a mission's lead may word again: those her team
+        proves or its setter confirms, and that are not yet met."""
+        from cortiva.core import missions as _ms
+
+        seen = (_ms.load_state(self.agents_dir).get(str(mission["mission_id"])) or {}).get(
+            "conditions"
+        ) or {}
+        lines = []
+        for cond in mission.get("end_state") or []:
+            kind = str((cond.get("check") or {}).get("type") or "http")
+            if kind in ("team", "owner") and not (seen.get(str(cond["id"])) or {}).get("met"):
+                lines.append(f"- {cond['id']}: {cond.get('describe')}")
+        return "\n".join(lines)
 
     def _stages_have(self, mission: dict[str, Any]) -> str:
         from cortiva.core import missions as _ms
@@ -10216,6 +10377,8 @@ class Fabric:
     async def _steer_stages(self, lead: Agent, mission: dict[str, Any]) -> None:
         """Ask the lead to steer from what the team found, and act on it:
         members turned to what comes first, further checks given."""
+        from cortiva.core import asks as _as
+        from cortiva.core import missions as _ms
         from cortiva.core import stages as _st
 
         mid = str(mission["mission_id"])
@@ -10223,6 +10386,14 @@ class Fabric:
         if record is None:
             return
         team = self._mission_team(mission)
+        issuer = self._mission_setter(mission)[0]
+        asked = self._asks_block(mission)
+        stops = any(
+            a.get("kind") == _as.STOP and a.get("state") in (_as.OPEN, _as.STOPPED)
+            for a in _as.of(self.agents_dir, mid).get("asks") or []
+        )
+        owns = self._owns_mission_register(lead, mission)
+        amendable = self._amendable_conditions(mission) if stops and owns else ""
         since = str(record.get("reviewed_at") or record.get("at") or "")
         finished = {aid: self._finished_since(aid, since)[-6:] for aid, _, _ in team}
         closed = ""
@@ -10245,6 +10416,9 @@ class Fabric:
                     self._measures_context(lead),
                     closed,
                     self._what_is_held(lead),
+                    asked,
+                    issuer,
+                    amendable,
                 ),
                 _st.SYSTEM,
             )
@@ -10283,6 +10457,86 @@ class Fabric:
             record.get("focus") or "(not said)",
             str(record.get("why") or "")[:200],
         )
+        # What whoever set the mission asked for, as the lead answers it: a
+        # member sees to it as a check on the way, or it is there to be
+        # seen, or it is stopped, or it is a plain no.
+        asks_record = _as.of(self.agents_dir, mid)
+        for n, said, rest in _as.parse_answers(review["asked"]):
+            ask = _as.ask_of(asks_record, n)
+            if ask is None or ask.get("state") != _as.OPEN:
+                continue
+            word = said.strip().upper()
+            what = str(ask.get("what"))[:120]
+            if word in ("SEEN", "NOT"):
+                _as.answer(self.agents_dir, mid, n, _as.SEEN if word == "SEEN" else _as.NOT, rest)
+                logger.info(
+                    "Asked: %s says what %s asked for (%s) %s: %s",
+                    lead.id,
+                    issuer,
+                    what,
+                    "can be seen" if word == "SEEN" else "will not be done",
+                    rest[:200],
+                )
+            elif word == "STOPPED":
+                if ask.get("kind") != _as.STOP:
+                    continue
+                aside = _st.set_aside(
+                    self.agents_dir,
+                    mid,
+                    _as.refs(rest),
+                    f"{issuer} said to stop: {what}",
+                )
+                _as.answer(self.agents_dir, mid, n, _as.STOPPED, rest)
+                logger.info(
+                    "Asked: %s stops what %s said to stop (%s); no more work goes to %s",
+                    lead.id,
+                    issuer,
+                    what,
+                    ", ".join(f"{a}.{b}" for a, b in aside) or "no check named",
+                )
+            elif ask.get("kind") == _as.WANTS:
+                who = self._member_named(said, team)
+                at = re.search(r"\d+", rest)
+                if not who:
+                    continue
+                records = _st.load(self.agents_dir)
+                live = records.get(mid)
+                if live is None:
+                    continue
+                wording = _as.check_wording(ask, issuer)
+                check = None
+                for stage_n in (int(at.group(0)) if at else 0, int(live.get("focus") or 0), 1):
+                    check = _st.add_check(live, stage_n, wording, who, ask=n)
+                    if check is not None:
+                        break
+                if check is not None:
+                    _st.save(self.agents_dir, records)
+                    logger.info(
+                        "Asked: %s gives %s what %s asked for (%s) to see to, as check %s",
+                        lead.id,
+                        who,
+                        issuer,
+                        what,
+                        check.get("k"),
+                    )
+        if review["amend"] and stops and owns:
+            for cid, wording in review["amend"][:2]:
+                ok, why = _ms.amend(
+                    self.agents_dir, lead.id, condition=cid, describe=wording, mission_id=mid
+                )
+                logger.info(
+                    "Mission %s: %s %s condition %s on what %s said to stop: %s",
+                    mid,
+                    lead.id,
+                    "words again" if ok else "could not word again",
+                    cid,
+                    issuer,
+                    wording[:200] if ok else why,
+                )
+                if ok:
+                    self._emit("mission.amended", mission_id=mid, condition=cid, by=lead.id)
+                    self._mission_probed_at = 0.0
+        record = _st.of(self.agents_dir, mid) or record
         lead_name = self._lead_name(lead, team)
         holds = self._what_is_held(lead)
         turned: set[tuple[str, str]] = set()
@@ -10370,12 +10624,14 @@ class Fabric:
         if review["say"]:
             logger.info("Stages: %s on where %s stands: %s", lead.id, mid, review["say"][:300])
 
-    async def _ipc_stage_list(self, token: str = "", **_: Any) -> dict[str, Any]:
+    async def _ipc_stage_list(
+        self, token: str = "", full: bool = False, **_: Any
+    ) -> dict[str, Any]:
         who = self._chat_whoami(token)
         if who is None:
             return {"ok": False, "error": "this session has no valid token"}
         agent = self.agents.get(who[0])
-        text = self._stages_context(agent) if agent is not None else ""
+        text = self._stages_context(agent, full=bool(full)) if agent is not None else ""
         return {"ok": True, "text": text or "No way to the end has been laid out yet."}
 
     async def _ipc_stage_found(
@@ -10423,6 +10679,24 @@ class Fabric:
         if not ok:
             return {"ok": False, "error": said}
         record = _st.of(self.agents_dir, mid) or {}
+        if said == "in order" and before.get("ask"):
+            # What whoever set the mission asked for is said to be there.
+            from cortiva.core import asks as _as
+
+            done = _as.answer(
+                self.agents_dir,
+                mid,
+                int(before["ask"]),
+                _as.SEEN,
+                f"{agent.id} at check {stage}.{check}: {' '.join(str(found).split())}",
+            )
+            if done is not None:
+                logger.info(
+                    "Asked: %s says what was asked for (%s) is there to be seen: %s",
+                    agent.id,
+                    str(done.get("what"))[:120],
+                    " ".join(str(found).split())[:200],
+                )
         asked = ""
         if said != "in order" and str(needs or "").strip():
             asked = self._ask_for_yes(agent, mid, record, int(stage), int(check), needs)
@@ -10725,7 +10999,12 @@ class Fabric:
         try:
             from cortiva.core import missions as _ms
 
-            block = _ms.context_block(mine, state)
+            asked: dict[str, str] = {}
+            for m in mine:
+                said = self._asks_block(m, brief=True)
+                if said:
+                    asked[str(m["mission_id"])] = said
+            block = _ms.context_block(mine, state, asked=asked)
             holds = self._team_holds(mine, state) if _ms.team_guide(mine, state) else ""
             return f"{block}\n\n{holds}" if block and holds else block
         except Exception:
@@ -11056,7 +11335,8 @@ class Fabric:
         return {
             "ok": True,
             "part": part,
-            "text": agent.read_identity(part) or "(empty)",
+            "text": (agent.plan_in_view() if part == "plan" else agent.read_identity(part))
+            or "(empty)",
         }
 
     _DEBRIEF_MIN_TOOLS = 5  # a session that barely touched anything has little to teach

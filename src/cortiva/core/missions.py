@@ -1428,13 +1428,26 @@ def _issuer(m: dict[str, Any]) -> str:
     return str(by or "the person who issued it")
 
 
+def issuer(m: dict[str, Any]) -> str:
+    """Whoever set a mission, as the team knows them."""
+    return _issuer(m)
+
+
 def context_block(
     missions: list[dict[str, Any]],
     state: dict[str, Any],
     *,
     now: datetime | None = None,
+    asked: dict[str, str] | None = None,
 ) -> str:
-    """The block injected at plan / execute / reassess for a member."""
+    """The block injected at plan / execute / reassess for a member.
+    ``asked`` is what whoever set each mission has asked for since, by
+    mission id (see cortiva.core.asks).
+
+    Every member was told here that work which moved no condition was not
+    work on the mission. The conditions had been written weeks before; what
+    the mission's setter had asked for since moved none of them, and so
+    none of it was anybody's work (Mini-2, 17 Nov to 7 Dec 2026)."""
     if not missions:
         return ""
     now = now or datetime.now(UTC)
@@ -1496,10 +1509,19 @@ def context_block(
                         "is observed."
                     )
                 lines.append(line)
-            lines.append(
-                "Your next action is whatever moves the first ❌. Work that moves no "
-                "condition is not work on this mission."
-            )
+            said = str((asked or {}).get(str(m["mission_id"])) or "").strip()
+            if said:
+                lines.append("\n" + said + "\n")
+                lines.append(
+                    f"Your next action is what {_issuer(m)} has asked for above and "
+                    "nobody is on, or whatever moves the first ❌. Work that does neither "
+                    "is not work on this mission."
+                )
+            else:
+                lines.append(
+                    "Your next action is whatever moves the first ❌. Work that moves no "
+                    "condition is not work on this mission."
+                )
         lines.append("")
     return "\n".join(lines).rstrip()
 
