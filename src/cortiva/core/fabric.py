@@ -10157,6 +10157,11 @@ class Fabric:
                         except Exception:
                             logger.exception("could not apply what was stopped on %s", mid)
                         record = _st.of(self.agents_dir, mid) or record
+                    try:
+                        await self._weigh_claims(lead, m)
+                    except Exception:
+                        logger.exception("could not weigh what was said to be there on %s", mid)
+                    record = _st.of(self.agents_dir, mid) or record
                     asked_at = str(_as.of(self.agents_dir, mid).get("asked_at") or "")
                     if not unread and _st.review_due(record, asked_at=asked_at):
                         await self._steer_stages(lead, m)
@@ -10283,6 +10288,87 @@ class Fabric:
             if kind in ("team", "owner") and not (seen.get(str(cond["id"])) or {}).get("met"):
                 out.append((str(cond["id"]), str(cond.get("describe") or "")))
         return out
+
+    async def _weigh_claims(self, lead: Agent, mission: dict[str, Any]) -> None:
+        """Have what a member says is there weighed against the setter's own
+        words by a colleague who did not do it. Yes: the ask is seen. No:
+        the check is not in order after all, and what is still missing is
+        the member's work."""
+        from cortiva.core import asks as _as
+        from cortiva.core import stages as _st
+
+        mid = str(mission["mission_id"])
+        waiting = _as.claims(_as.of(self.agents_dir, mid))
+        if not waiting:
+            return
+        issuer = self._mission_setter(mission)[0]
+        team = self._mission_team(mission)
+        title = str(mission.get("title") or "")
+        for ask in waiting:
+            held = ask.get("claim") or {}
+            doer = str(held.get("by") or "")
+            # The lead weighs it, unless it is the lead's own.
+            weigher = lead if lead.id != doer else None
+            if weigher is None:
+                weigher = next(
+                    (self.agents[aid] for aid, _, _ in team if aid != doer and aid in self.agents),
+                    None,
+                )
+            if weigher is None:
+                continue
+            name = next((nm for aid, nm, _ in team if aid == doer and nm), doer)
+            so, why, missing = _as.parse_weigh(
+                await self._ponder_as(
+                    weigher, _as.weigh_prompt(issuer, ask, name, title), _st.SYSTEM
+                )
+            )
+            n, k = int(held.get("stage") or 0), int(held.get("check") or 0)
+            _as.weighed(self.agents_dir, mid, int(ask["n"]), so, weigher.id, why)
+            what = str(ask.get("what"))[:120]
+            if so:
+                logger.info(
+                    "Asked: %s weighed what %s says is there (%s) against what %s wrote: it is. %s",
+                    weigher.id,
+                    doer,
+                    what,
+                    issuer,
+                    why[:200],
+                )
+            elif so is False:
+                still = missing or why or "what was asked for is not yet there to be seen"
+                ok, _said, fixes = _st.record_found(
+                    self.agents_dir,
+                    mid,
+                    n,
+                    k,
+                    weigher.id,
+                    order="not-in-order",
+                    found=(
+                        f"{weigher.id} weighed what {doer} said was there against what "
+                        f"{issuer} wrote, and it is not yet what was asked for: {why}"
+                    ),
+                    fix=still,
+                )
+                member = self.agents.get(doer)
+                record = _st.of(self.agents_dir, mid) or {}
+                if ok and member is not None:
+                    for one in fixes:
+                        self._give_work(
+                            member,
+                            _st.fix_text(record, n, k, one),
+                            behind=(_st.CHECK_MARK,),
+                        )
+                logger.info(
+                    "Asked: %s weighed what %s says is there (%s) against what %s wrote: "
+                    "not yet. %s Still missing, now %s's work: %s",
+                    weigher.id,
+                    doer,
+                    what,
+                    issuer,
+                    why[:200],
+                    doer,
+                    still[:200],
+                )
 
     async def _apply_stops(self, lead: Agent, mission: dict[str, Any]) -> None:
         """Take what whoever set the mission said to stop off the way: the
@@ -10735,20 +10821,31 @@ class Fabric:
         if not ok:
             return {"ok": False, "error": said}
         record = _st.of(self.agents_dir, mid) or {}
+        noted = ""
         if said == "in order" and before.get("ask"):
             # What whoever set the mission asked for is said to be there.
             from cortiva.core import asks as _as
 
-            done = _as.answer(
+            # It is not seen on the say of whoever did it: a colleague
+            # weighs it against what was written.
+            done = _as.claim(
                 self.agents_dir,
                 mid,
                 int(before["ask"]),
-                _as.SEEN,
-                f"{agent.id} at check {stage}.{check}: {' '.join(str(found).split())}",
+                by=agent.id,
+                found=str(found),
+                stage=int(stage),
+                check=int(check),
             )
             if done is not None:
+                noted = (
+                    " A colleague will now weigh this against what was asked for, in the "
+                    "words it was asked in. It counts as there when they agree; if they do "
+                    "not, what is still missing comes back to you."
+                )
                 logger.info(
-                    "Asked: %s says what was asked for (%s) is there to be seen: %s",
+                    "Asked: %s says what was asked for (%s) is there to be seen; it is to "
+                    "be weighed: %s",
                     agent.id,
                     str(done.get("what"))[:120],
                     " ".join(str(found).split())[:200],
@@ -10805,7 +10902,7 @@ class Fabric:
         return {
             "ok": True,
             "text": f"recorded: check {stage}.{check} is {said}. Your lead and the team now "
-            f"see what you found.{tail}{asked}",
+            f"see what you found.{tail}{asked}{noted}",
         }
 
     def _ask_for_yes(

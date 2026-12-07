@@ -666,6 +666,145 @@ def answer(
     return ask
 
 
+# ----------------------------------------------------------------------
+# What is said to be there, weighed against what they wrote
+# ----------------------------------------------------------------------
+
+WEIGH_TRIES = 3
+
+
+def words(ask: dict[str, Any]) -> list[tuple[str, str]]:
+    """(day, what they wrote) for each time the setter asked for this."""
+    out = [(_day(str(ask.get("at") or "")), str(ask.get("said") or ""))]
+    for t in ask.get("again") or []:
+        if isinstance(t, dict) and t.get("said") and t.get("said") != ask.get("said"):
+            out.append((_day(str(t.get("at") or "")), str(t["said"])))
+    return out[:6]
+
+
+def claim(
+    agents_dir: Path,
+    mission_id: str,
+    n: int,
+    *,
+    by: str,
+    found: str,
+    stage: int,
+    check: int,
+    now: datetime | None = None,
+) -> dict[str, Any] | None:
+    """A member says what was asked for is there. It is not yet seen: it
+    waits to be weighed by a colleague against the setter's own words."""
+    records = load(agents_dir)
+    ask = ask_of(records.get(str(mission_id)) or {}, n)
+    if ask is None or ask.get("state") != OPEN:
+        return None
+    ask["claim"] = {
+        "by": by,
+        "found": " ".join(str(found or "").split())[:900],
+        "stage": int(stage),
+        "check": int(check),
+        "at": _now(now).isoformat(),
+        "tries": 0,
+    }
+    save(agents_dir, records)
+    return ask
+
+
+def claims(record: dict[str, Any]) -> list[dict[str, Any]]:
+    """What members have said is there and nobody has yet weighed."""
+    return [
+        a
+        for a in record.get("asks") or []
+        if isinstance(a, dict) and a.get("state") == OPEN and isinstance(a.get("claim"), dict)
+    ]
+
+
+def weigh_prompt(issuer: str, ask: dict[str, Any], doer: str, title: str) -> str:
+    """The question put to a colleague who did not do the work: would the
+    setter, reading their own words again, say this is what they asked for?
+
+    A founder wrote that his home page's "design and imagery would leave me
+    emotionally dead". A member put a faint picture behind the headline and
+    was about to record the ask as there to be seen (Mini-2, 7 Dec 2026)."""
+    said = "\n".join(f'- {day}: "{text[:420]}"' for day, text in words(ask))
+    found = str((ask.get("claim") or {}).get("found") or "")
+    return (
+        f"The mission: {title}.\n{issuer}, who set it, asked for something in these "
+        f"words:\n{said}\nYour team took that as: {ask.get('what')}.\n\n"
+        f'{doer} now says it is there to be seen, and describes it so:\n"{found}"\n\n'
+        f"Weigh it as {issuer} would, reading their own words again and taking nothing on "
+        f"trust. What would have to be there for {issuer} to say that this is what they "
+        f"asked for? Does what {doer} describes amount to that, or to a part of it? A part "
+        "done is not the thing done, and a thing merged or approved is not a thing "
+        f"{issuer} can see.\n"
+        "Answer on these lines and nothing else:\n"
+        "SO: YES or NO\n"
+        "WHY: <one sentence>\n"
+        f"MISSING: <if NO: what {issuer} would still find missing, said as something "
+        f"{doer} can make or change>"
+    )
+
+
+def parse_weigh(answer: str) -> tuple[bool | None, str, str]:
+    """(so, why, what is still missing); ``so`` is None with no verdict."""
+    so: bool | None = None
+    why = missing = ""
+    for raw in str(answer or "").splitlines():
+        head, sep, rest = raw.strip().lstrip("*-# ").partition(":")
+        key = head.strip().strip("*").upper()
+        rest = " ".join(rest.split()).strip("*<> ")
+        if not sep or not rest:
+            continue
+        if key == "SO" and so is None:
+            word = rest.split()[0].strip(".,").upper()
+            so = True if word == "YES" else False if word == "NO" else None
+        elif key == "WHY" and not why:
+            why = rest[:300]
+        elif key == "MISSING" and not missing and not rest.upper().startswith(("NONE", "N/A")):
+            missing = rest[:300]
+    return so, why, missing
+
+
+def weighed(
+    agents_dir: Path,
+    mission_id: str,
+    n: int,
+    so: bool | None,
+    by: str,
+    why: str,
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Record a weighing. Yes: it is seen. No: it is still asked for, and
+    says why. No verdict: it is weighed again, a few times at most, and
+    then taken as the member said, with that written beside it."""
+    records = load(agents_dir)
+    ask = ask_of(records.get(str(mission_id)) or {}, n)
+    held = (ask or {}).get("claim")
+    if ask is None or not isinstance(held, dict):
+        return None
+    stamp = _now(now).isoformat()
+    where = (
+        f"{held.get('by')} at check {held.get('stage')}.{held.get('check')}: {held.get('found')}"
+    )
+    if so is None:
+        held["tries"] = int(held.get("tries") or 0) + 1
+        if held["tries"] < WEIGH_TRIES:
+            save(agents_dir, records)
+            return ask
+        so, why = True, "nobody could be got to weigh it"
+    ask.pop("claim", None)
+    if so:
+        ask["state"] = SEEN
+        ask["where"] = f"{where} (weighed by {by}: {why})"[:400]
+        ask["answered_at"] = stamp
+    else:
+        ask["weighed_no"] = {"by": by, "why": why[:300], "at": stamp}
+    save(agents_dir, records)
+    return ask
+
+
 def check_wording(ask: dict[str, Any], issuer: str) -> str:
     """How an ask reads as a check on the way: is it there to be seen?"""
     said = str(ask.get("said") or "")

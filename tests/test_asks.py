@@ -343,15 +343,16 @@ def test_what_the_setter_asks_for_becomes_a_members_work_and_what_they_stop_is_s
         "ASKED: 1 | Ana | 1\n"
         "SAY: Statements are being gathered; the weekly summary is stopped.\n"
     )
+    answers = {
+        "You steer.": steer,
+        "Go through them one at a time": "1.1 | NO\n2.1 | NO\n3.1 | YES\n3.2 | YES\n9.9 | YES\n",
+        "One of the mission's conditions": (
+            "REWORD: The owner can read the month's figures herself whenever she looks."
+        ),
+    }
     fab, asked = _fabric(
         tmp_path,
-        {
-            "You steer.": steer,
-            "Go through them one at a time": "1.1 | NO\n2.1 | NO\n3.1 | YES\n3.2 | YES\n9.9 | YES\n",
-            "One of the mission's conditions": (
-                "REWORD: The owner can read the month's figures herself whenever she looks."
-            ),
-        },
+        answers,
         {
             "came first": "WANTS: every supplier statement on file before anything else",
             "Drop it": "STOP: sending the owner the weekly summary by email",
@@ -464,9 +465,63 @@ def test_what_the_setter_asks_for_becomes_a_members_work_and_what_they_stop_is_s
             found="All 31 supplier statements for November are in /statements, listed by supplier",
         )
     )
-    assert said["ok"]
+    assert said["ok"] and "A colleague will now weigh this" in said["text"]
+    # It is not seen on Ana's say: the lead, who did not do it, weighs it against Olu's words.
     one = asks.ask_of(asks.of(tmp_path, "m-1"), 1)
-    assert one["state"] == asks.SEEN and "All 31 supplier statements" in one["where"]
+    assert one["state"] == asks.OPEN and one["claim"]["by"] == "ana"
+    answers["Weigh it as Olu would"] = (
+        "SO: NO\nWHY: Only November's statements are there, and Olu asked for every supplier's.\n"
+        "MISSING: the statements of the nine suppliers that have sent none\n"
+    )
+    asyncio.run(fab._weigh_claims(lead, mission))
+    weighing = asked[-1]
+    assert '- 20 Nov: "I would have thought the supplier statements came first."' in weighing
+    assert "Ana now says it is there to be seen" in weighing and "All 31 supplier" in weighing
+    one = asks.ask_of(asks.of(tmp_path, "m-1"), 1)
+    assert one["state"] == asks.OPEN and "claim" not in one and one["weighed_no"]["by"] == "lead"
+    back = st.check_of(st.of(tmp_path, "m-1") or {}, 1, 2)
+    assert back is not None and back["order"] == "not in order"
+    assert "it is not yet what was asked for: Only November's statements" in back["found"]
+    mine = [t.description for t in fab.agents["ana"].task_queue.tasks if t.status == "pending"]
+    assert any(m.startswith("Put in order 1.2: the statements of the nine suppliers") for m in mine)
+
+    # Ana gets the rest, says so again, and this time it is what was asked for.
+    asyncio.run(
+        fab._ipc_stage_found(
+            token="t",
+            stage=1,
+            check=2,
+            order="in-order",
+            found="Statements from all 40 suppliers are now in /statements, the nine chased today",
+        )
+    )
+    answers["Weigh it as Olu would"] = "**SO:** YES\nWHY: Every supplier's statement is on file.\n"
+    asyncio.run(fab._weigh_claims(lead, mission))
+    one = asks.ask_of(asks.of(tmp_path, "m-1"), 1)
+    assert one["state"] == asks.SEEN and "all 40 suppliers" in one["where"]
+    assert "weighed by lead: Every supplier's statement is on file." in one["where"]
+    # Nothing left to weigh: nobody is asked again.
+    put = len(asked)
+    asyncio.run(fab._weigh_claims(lead, mission))
+    assert len(asked) == put
+
+
+def test_a_claim_nobody_can_be_got_to_weigh_is_taken_as_said_after_a_few_tries(
+    tmp_path: Path,
+) -> None:
+    message = {"key": "k1", "at": "2026-11-20T08:00:00+00:00", "to": ["ana"], "subject": "s"}
+    asks.record_read(tmp_path, "m-1", {**message, "words": "w"}, [(asks.WANTS, "statements", 0)])
+    assert asks.claims(asks.of(tmp_path, "m-1")) == []
+    asks.claim(tmp_path, "m-1", 1, by="ana", found="they are all there now", stage=1, check=2)
+    assert [a["n"] for a in asks.claims(asks.of(tmp_path, "m-1"))] == [1]
+    assert asks.parse_weigh("no idea") == (None, "", "")
+    assert asks.parse_weigh("SO: NO.\nWHY: a part only\nMISSING: N/A") == (False, "a part only", "")
+    for _ in range(asks.WEIGH_TRIES - 1):
+        asks.weighed(tmp_path, "m-1", 1, None, "lead", "")
+        assert asks.ask_of(asks.of(tmp_path, "m-1"), 1)["state"] == asks.OPEN
+    asks.weighed(tmp_path, "m-1", 1, None, "lead", "")
+    one = asks.ask_of(asks.of(tmp_path, "m-1"), 1)
+    assert one["state"] == asks.SEEN and "nobody could be got to weigh it" in one["where"]
 
 
 def test_a_mind_is_shown_what_is_open_on_its_list_not_everything_it_ever_finished(
