@@ -481,94 +481,92 @@ def answer_rule(issuer: str) -> str:
 # ----------------------------------------------------------------------
 
 
-def unweighed(record: dict[str, Any], keys: list[str]) -> list[str]:
-    """The checks (as '4.7') that some stop in force has not yet been
-    weighed against."""
-    standing = stops(record)
-    return [k for k in keys if any(k not in (a.get("weighed") or []) for a in standing)]
+def unweighed(stop: dict[str, Any], keys: list[str]) -> list[str]:
+    """The checks (as '4.7') a stop has not yet been weighed against."""
+    seen = set(stop.get("weighed") or [])
+    return [k for k in keys if k not in seen]
 
 
-def aside_prompt(issuer: str, record: dict[str, Any], checks: list[str], mission: str) -> str:
-    """One small question: which checks on the way are about something the
-    setter has said to stop? Asked to name them herself in her steer, a
-    lead wrote the number of a stage, nothing was set aside, and her next
-    sentence was about the thing she had just stopped (Mini-2, 7 Dec 2026)."""
-    said = "\n".join(
-        f'{a["n"]}. {a.get("what")} — "{str(a.get("said"))[:220]}" ({_day(str(a.get("at")))})'
-        for a in stops(record)
+def _stop_said(issuer: str, stop: dict[str, Any]) -> str:
+    return (
+        f"{issuer}, who set this mission, wrote on {_day(str(stop.get('at')))}: "
+        f'"{str(stop.get("said"))[:300]}"\n'
+        f"Your team took that as: stop {stop.get('what')}."
     )
+
+
+def aside_prompt(issuer: str, stop: dict[str, Any], checks: list[str], mission: str) -> str:
+    """One small question about one thing the setter said to stop: which
+    checks on the way are about it? Every check is answered.
+
+    Asked to name such checks herself in her steer, a lead wrote the number
+    of a stage and nothing was set aside. Asked to pick them out of a list,
+    the model answered NONE to thirty-six checks, fourteen of which waited
+    on the very notification that had been stopped; asked yes or no of
+    each, and given time to think, it named those fourteen and no others
+    (Mini-2, 7 Dec 2026)."""
     listed = "\n".join(checks)
     return (
-        f"{mission}\n\n{issuer}, who set this mission, has said to stop these:\n{said}\n\n"
+        f"{mission}\n\n{_stop_said(issuer, stop)}\n\n"
         "These checks on your team's way are not in order, or not yet looked at:\n"
         f"{listed}\n\n"
-        f"Which of these checks are about something {issuer} has said to stop? A check "
-        "is about it when putting that check in order would mean doing, mending, "
-        "delivering or waiting for the very thing they said to stop. A check about "
-        "something else that only mentions it is not.\n"
-        "Answer with one line for each such check, and nothing else:\n"
-        "ASIDE: <the check's number, as 4.7> | <the number of the stop it is about>\n"
-        "If none of them is, answer: NONE"
+        f"Go through them one at a time. A check is about the thing {issuer} said to stop "
+        "when what it looks for, or waits for, is that thing being done or delivered. A "
+        "check about something else that only mentions it is not.\n"
+        "Answer with one line for every check and nothing else:\n"
+        "<the check's number> | YES or NO"
     )
 
 
-def parse_aside(answer: str) -> list[tuple[int, int, int]]:
-    """(stage, check, stop number) for each check to be set aside."""
-    out: list[tuple[int, int, int]] = []
+def parse_aside(answer: str) -> list[tuple[int, int]]:
+    """(stage, check) for each check answered YES."""
+    out: list[tuple[int, int]] = []
     for raw in str(answer or "").splitlines():
-        line = raw.strip().lstrip("-*• ").strip().strip("*")
-        key, sep, said = line.partition(":")
-        if not sep or key.strip().strip("*").upper() != "ASIDE":
-            continue
-        which, _, stop = said.partition("|")
-        pair = re.search(r"(\d{1,2})\.(\d{1,3})", which)
-        n = re.search(r"\d+", stop)
-        if pair and n:
-            row = (int(pair.group(1)), int(pair.group(2)), int(n.group(0)))
-            if row not in out:
-                out.append(row)
+        m = re.match(
+            r"[-*•\s]*\**(\d{1,2})\.(\d{1,3})\**\s*\|\s*\**\s*(YES|NO)\b", raw.strip(), re.I
+        )
+        if m and m.group(3).upper() == "YES":
+            pair = (int(m.group(1)), int(m.group(2)))
+            if pair not in out:
+                out.append(pair)
     return out
 
 
 def mark_weighed(
     agents_dir: Path,
     mission_id: str,
+    n: int,
     keys: list[str],
-    aside: dict[int, list[str]] | None = None,
+    aside: list[str] | None = None,
     *,
     now: datetime | None = None,
 ) -> None:
-    """Every stop in force has now been weighed against these checks; a
-    stop that set some aside says which."""
+    """A stop has now been weighed against these checks; it is in force,
+    and says which checks it has set aside."""
     records = load(agents_dir)
-    record = records.get(str(mission_id)) or {}
-    stamp = _now(now).isoformat()
-    for a in stops(record):
-        seen: list[str] = a.setdefault("weighed", [])
-        seen += [k for k in keys if k not in seen]
-        del seen[:-400]
-        took = (aside or {}).get(int(a["n"])) or []
-        if took or a.get("state") == OPEN:
-            was = [w for w in str(a.get("where") or "").split(", ") if re.fullmatch(r"[\d.]+", w)]
-            a["state"] = STOPPED
-            a["where"] = ", ".join([*was, *[k for k in took if k not in was]])
-            a["answered_at"] = stamp
+    stop = ask_of(records.get(str(mission_id)) or {}, n)
+    if stop is None:
+        return
+    seen: list[str] = stop.setdefault("weighed", [])
+    seen += [k for k in keys if k not in seen]
+    del seen[:-400]
+    was = [w for w in str(stop.get("where") or "").split(", ") if re.fullmatch(r"\d+\.\d+", w)]
+    stop["state"] = STOPPED
+    stop["where"] = ", ".join([*was, *[k for k in aside or [] if k not in was]])
+    stop["answered_at"] = _now(now).isoformat()
     save(agents_dir, records)
 
 
-def condition_prompt(issuer: str, record: dict[str, Any], describe: str, title: str) -> str:
-    """One small question about one condition of the mission: does it, as
-    worded, still ask for something the setter has said to stop?"""
-    said = "\n".join(
-        f'{a["n"]}. {a.get("what")} — "{str(a.get("said"))[:220]}" ({_day(str(a.get("at")))})'
-        for a in stops(record)
-    )
+def condition_prompt(issuer: str, stop: dict[str, Any], describe: str, title: str) -> str:
+    """One small question about one condition and one stop: does the
+    condition, as worded, still ask for the thing that was stopped? Put all
+    the stops at once, the model cut the wrong clause (Mini-2, 7 Dec 2026)."""
     return (
-        f"{issuer}, who set the mission '{title}', has said to stop these:\n{said}\n\n"
+        f"The mission: {title}.\n{_stop_said(issuer, stop)}\n\n"
         f'One of the mission\'s conditions, which your team proves, reads:\n"{describe}"\n\n'
-        f"Does this condition, as it is worded, still ask for something {issuer} has said "
-        "to stop? If it does, write it again without that part, keeping everything else "
-        "it asks for, in one full sentence.\n"
+        f"Is there a part of this condition that asks for the very thing {issuer} said to "
+        "stop? If there is, write the condition again with that part taken out and "
+        "everything else kept, in one full sentence. If there is not, keep it.\n"
         "Answer with one line and nothing else:\n"
         "KEEP\n"
         "or\n"
@@ -576,35 +574,47 @@ def condition_prompt(issuer: str, record: dict[str, Any], describe: str, title: 
     )
 
 
+def _plain(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(text or "").lower())
+
+
 def parse_condition(answer: str, was: str) -> str:
-    """The condition worded again, or '' when it is kept as it is. A
-    rewording that says the same words again is not one."""
+    """The condition worded again, or '' when it is kept as it is. The
+    same words again are not a rewording, and nor is one that says more
+    than the condition did: a part is taken out, nothing is added."""
     for raw in str(answer or "").splitlines():
         line = raw.strip().lstrip("-*• ").strip()
         key, sep, said = line.partition(":")
         if sep and key.strip().strip("*").upper() == "REWORD":
             new = " ".join(said.split()).strip('"“” ')
-            if (
-                len(new) >= 20
-                and _norm(new) != _norm(was)
-                and len(_norm(new)) < len(_norm(was)) + 40
-            ):
+            if len(new) >= 20 and _plain(new) != _plain(was) and len(new) <= len(was) + 20:
                 return new[:400]
     return ""
 
 
-def conditions_unweighed(record: dict[str, Any], cids: list[str]) -> list[str]:
-    """The conditions some stop in force has not been weighed against."""
-    standing = stops(record)
-    return [c for c in cids if any(c not in (a.get("conditions") or []) for a in standing)]
-
-
-def mark_condition(agents_dir: Path, mission_id: str, cid: str) -> None:
+def touch(agents_dir: Path, mission_id: str, *, now: datetime | None = None) -> None:
+    """What was asked for has changed the way: the lead looks again."""
     records = load(agents_dir)
-    for a in stops(records.get(str(mission_id)) or {}):
-        seen: list[str] = a.setdefault("conditions", [])
-        if cid not in seen:
-            seen.append(cid)
+    record = records.get(str(mission_id))
+    if record is not None:
+        record["asked_at"] = _now(now).isoformat()
+        save(agents_dir, records)
+
+
+def conditions_unweighed(stop: dict[str, Any], cids: list[str]) -> list[str]:
+    """The conditions a stop has not been weighed against."""
+    seen = set(stop.get("conditions") or [])
+    return [c for c in cids if c not in seen]
+
+
+def mark_condition(agents_dir: Path, mission_id: str, n: int, cid: str) -> None:
+    records = load(agents_dir)
+    stop = ask_of(records.get(str(mission_id)) or {}, n)
+    if stop is None:
+        return
+    seen: list[str] = stop.setdefault("conditions", [])
+    if cid not in seen:
+        seen.append(cid)
     save(agents_dir, records)
 
 

@@ -10149,6 +10149,14 @@ class Fabric:
                     except Exception:
                         logger.exception("could not read what was asked for %s", mid)
                         unread = 0
+                    # What they said to stop is taken off the way as soon
+                    # as it has been read, not at the next steer.
+                    if not unread:
+                        try:
+                            await self._apply_stops(lead, m)
+                        except Exception:
+                            logger.exception("could not apply what was stopped on %s", mid)
+                        record = _st.of(self.agents_dir, mid) or record
                     asked_at = str(_as.of(self.agents_dir, mid).get("asked_at") or "")
                     if not unread and _st.review_due(record, asked_at=asked_at):
                         await self._steer_stages(lead, m)
@@ -10279,81 +10287,81 @@ class Fabric:
     async def _apply_stops(self, lead: Agent, mission: dict[str, Any]) -> None:
         """Take what whoever set the mission said to stop off the way: the
         checks that are about it are set aside, and a condition that still
-        asks for it is worded again. One small question for the checks and
-        one for each condition, each asked once of what it has not yet been
-        asked about, so a stop goes on holding as new checks are made."""
+        asks for it is worded again. One stop at a time, one small question
+        for the checks and one for each condition, each put once about what
+        it has not yet been put about, so a stop goes on holding as new
+        checks are made."""
         from cortiva.core import asks as _as
         from cortiva.core import missions as _ms
         from cortiva.core import stages as _st
 
         mid = str(mission["mission_id"])
-        ledger = _as.of(self.agents_dir, mid)
-        if not _as.stops(ledger):
+        standing = [int(a["n"]) for a in _as.stops(_as.of(self.agents_dir, mid))]
+        if not standing:
             return
         issuer = self._mission_setter(mission)[0]
-        record = _st.of(self.agents_dir, mid) or {}
-        lines = dict(_st.open_checks(record))
-        todo = _as.unweighed(ledger, list(lines))
-        if todo:
-            answer = await self._ponder_as(
-                lead,
-                _as.aside_prompt(
-                    issuer, ledger, [lines[k] for k in todo], _st._mission_line(mission)
-                ),
-                _st.SYSTEM,
-            )
-            by_stop: dict[int, list[tuple[int, int]]] = {}
-            for n, k, stop_n in _as.parse_aside(answer):
-                stop = _as.ask_of(ledger, stop_n)
-                if f"{n}.{k}" in todo and stop is not None and stop.get("kind") == _as.STOP:
-                    by_stop.setdefault(stop_n, []).append((n, k))
-            taken: dict[int, list[str]] = {}
-            for stop_n, pairs in by_stop.items():
-                stop = _as.ask_of(ledger, stop_n) or {}
-                aside = _st.set_aside(
-                    self.agents_dir,
-                    mid,
-                    pairs,
-                    f"{issuer} said to stop: {str(stop.get('what'))[:120]}",
+        owns = self._owns_mission_register(lead, mission)
+        said = _st._mission_line(mission)
+        title = str(mission.get("title") or "")
+        changed = False
+        for stop_n in standing:
+            stop = _as.ask_of(_as.of(self.agents_dir, mid), stop_n) or {}
+            what = str(stop.get("what"))[:120]
+            lines = dict(_st.open_checks(_st.of(self.agents_dir, mid) or {}))
+            todo = _as.unweighed(stop, list(lines))
+            if todo:
+                answer = await self._ponder_as(
+                    lead,
+                    _as.aside_prompt(issuer, stop, [lines[k] for k in todo], said),
+                    _st.SYSTEM,
                 )
-                if aside:
-                    taken[stop_n] = [f"{a}.{b}" for a, b in aside]
+                pairs = [p for p in _as.parse_aside(answer) if f"{p[0]}.{p[1]}" in todo]
+                aside = _st.set_aside(self.agents_dir, mid, pairs, f"{issuer} said to stop: {what}")
+                took = [f"{a}.{b}" for a, b in aside]
+                if took:
+                    changed = True
                     logger.info(
                         "Asked: %s said to stop '%s'; %s sets aside %s, no more work goes to them",
                         issuer,
-                        str(stop.get("what"))[:100],
+                        what,
                         lead.id,
-                        ", ".join(taken[stop_n]),
+                        ", ".join(took),
                     )
-            _as.mark_weighed(self.agents_dir, mid, todo, taken)
-            ledger = _as.of(self.agents_dir, mid)
-        if not self._owns_mission_register(lead, mission):
-            return
-        conds = dict(self._amendable_conditions(mission))
-        for cid in _as.conditions_unweighed(ledger, list(conds)):
-            answer = await self._ponder_as(
-                lead,
-                _as.condition_prompt(issuer, ledger, conds[cid], str(mission.get("title") or "")),
-                _st.SYSTEM,
-            )
-            wording = _as.parse_condition(answer, conds[cid])
-            if wording:
-                ok, why = _ms.amend(
-                    self.agents_dir, lead.id, condition=cid, describe=wording, mission_id=mid
+                _as.mark_weighed(self.agents_dir, mid, stop_n, todo, took)
+            if not owns:
+                continue
+            for cid, describe in self._amendable_conditions(
+                next((m for m in _ms.load(self.agents_dir) if str(m["mission_id"]) == mid), mission)
+            ):
+                if cid not in _as.conditions_unweighed(stop, [cid]):
+                    continue
+                answer = await self._ponder_as(
+                    lead, _as.condition_prompt(issuer, stop, describe, title), _st.SYSTEM
                 )
-                logger.info(
-                    "Mission %s: %s %s condition %s on what %s said to stop: %s",
-                    mid,
-                    lead.id,
-                    "words again" if ok else "could not word again",
-                    cid,
-                    issuer,
-                    wording[:300] if ok else why,
-                )
-                if ok:
-                    self._emit("mission.amended", mission_id=mid, condition=cid, by=lead.id)
-                    self._mission_probed_at = 0.0
-            _as.mark_condition(self.agents_dir, mid, cid)
+                wording = _as.parse_condition(answer, describe)
+                if wording:
+                    ok, why = _ms.amend(
+                        self.agents_dir, lead.id, condition=cid, describe=wording, mission_id=mid
+                    )
+                    logger.info(
+                        "Mission %s: %s %s condition %s, since %s said to stop '%s': %s",
+                        mid,
+                        lead.id,
+                        "words again" if ok else "could not word again",
+                        cid,
+                        issuer,
+                        what,
+                        wording[:300] if ok else why,
+                    )
+                    if ok:
+                        changed = True
+                        self._emit("mission.amended", mission_id=mid, condition=cid, by=lead.id)
+                        self._mission_probed_at = 0.0
+                _as.mark_condition(self.agents_dir, mid, stop_n, cid)
+                stop = _as.ask_of(_as.of(self.agents_dir, mid), stop_n) or stop
+        if changed:
+            # The way is not what it was when the lead last looked.
+            _as.touch(self.agents_dir, mid)
 
     def _stages_have(self, mission: dict[str, Any]) -> str:
         from cortiva.core import missions as _ms
