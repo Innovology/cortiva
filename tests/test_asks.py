@@ -122,9 +122,14 @@ def test_each_message_is_read_alone_and_a_repeat_is_counted_not_listed_twice(
     shown = asks.block(record, "Olu", on={1: "ana is to see to it (check 1.2, not looked at yet)"})
     assert "What Olu, who set this mission, has asked for since" in shown
     assert "asked 2 times" in shown and "ana is to see to it (check 1.2" in shown
-    assert "2. WANTS STOPPED" in shown and "nobody is on it" in shown
-    # Asked twice, it comes ahead of what was asked once and later.
-    assert shown.index("1. WANTS") < shown.index("2. WANTS STOPPED")
+    # What they said to stop is told apart from what they want, and stays in force.
+    assert "Olu has said to stop these. Nothing is done, checked or waited for" in shown
+    assert "2. STOP (22 Nov): sending the owner the weekly summary by email" in shown
+    assert shown.index("1. WANTS") < shown.index("2. STOP")
+    # What nobody is on comes ahead of what someone is seeing to, however often asked.
+    more = {"asks": [*record["asks"], {**record["asks"][0], "n": 3, "what": "x", "again": []}]}
+    ahead = asks.block(more, "Olu", on={1: "ana is to see to it"})
+    assert ahead.index("3. WANTS") < ahead.index("1. WANTS") and "nobody is on it" in ahead
     # Nothing still asked for is out of sight, however many there are.
     many = {
         "asks": [
@@ -142,17 +147,58 @@ def test_each_message_is_read_alone_and_a_repeat_is_counted_not_listed_twice(
     }
     crowded = asks.block(many, "Olu", limit=4)
     assert "20. WANTS" in crowded and "17. WANTS" in crowded and "16. WANTS" not in crowded
-    assert "Also asked for and still standing: 16. thing 16 (16 Nov); 15. thing 15" in crowded
-    assert "1. thing 1 (1 Nov)" in crowded
-    assert "A reply is not the thing asked for" in shown
-    # A member is shown only what still stands.
-    asks.answer(tmp_path, "m-1", 2, asks.STOPPED, "3.1", now=T0)
-    whole = asks.block(asks.of(tmp_path, "m-1"), "Olu")
     assert (
-        "Answered:" in whole and "sending the owner the weekly summary by email — stopped" in whole
+        "Also asked for and still standing: 16. thing 16 (16 Nov; nobody is on it); 15. thing 15"
+        in crowded
     )
+    assert "1. thing 1 (1 Nov; nobody is on it)" in crowded
+    assert "A reply is not the thing asked for" in shown
+    # A stop goes on holding once it has been applied; a member is shown what still stands.
+    asks.mark_weighed(tmp_path, "m-1", ["3.1", "3.2"], {2: ["3.1"]}, now=T0)
+    kept = asks.of(tmp_path, "m-1")
+    assert asks.ask_of(kept, 2)["state"] == asks.STOPPED and asks.ask_of(kept, 2)["where"] == "3.1"
+    assert [a["n"] for a in asks.stops(kept)] == [2]
+    assert asks.unweighed(kept, ["3.1", "3.2", "3.3"]) == ["3.3"]
+    asks.answer(tmp_path, "m-1", 1, asks.SEEN, "the statements folder", now=T0)
+    whole = asks.block(asks.of(tmp_path, "m-1"), "Olu")
+    assert "2. STOP (22 Nov)" in whole and "Answered:" in whole
+    assert "your team says it can be seen" in whole
     brief = asks.block(asks.of(tmp_path, "m-1"), "Olu", brief=True)
-    assert "1. WANTS" in brief and "weekly summary" not in brief
+    assert "2. STOP (22 Nov): sending the owner" in brief and "Answered:" not in brief
+
+
+def test_what_was_said_to_stop_is_weighed_against_the_way_and_the_conditions() -> None:
+    record = {
+        "asks": [
+            {"n": 1, "kind": asks.WANTS, "what": "statements", "said": "s", "at": "2026-11-20"},
+            {
+                "n": 2,
+                "kind": asks.STOP,
+                "what": "sending the owner the weekly summary",
+                "said": "There is no need to send it to me. Drop it.",
+                "at": "2026-11-22T08:00:00+00:00",
+                "state": asks.OPEN,
+            },
+        ]
+    }
+    prompt = asks.aside_prompt(
+        "Olu", record, ["3.1 summary sent", "2.1 codes match"], "The mission"
+    )
+    assert "2. sending the owner the weekly summary" in prompt and "Drop it." in prompt
+    assert "3.1 summary sent" in prompt and "putting that check in order would mean" in prompt
+    assert "1. statements" not in prompt
+    got = asks.parse_aside("- ASIDE: 3.1 | 2\n**ASIDE:** check 3.2 | stop 2\nASIDE: 3.1 | 2\nNONE")
+    assert got == [(3, 1, 2), (3, 2, 2)]
+    assert asks.parse_aside("NONE") == []
+
+    was = "The owner is sent a summary of the books by email every week"
+    asked = asks.condition_prompt("Olu", record, was, "Books closed each month")
+    assert f'"{was}"' in asked and "KEEP" in asked and "REWORD:" in asked
+    assert asks.parse_condition("KEEP", was) == ""
+    # Saying the same words again is not a rewording.
+    assert asks.parse_condition(f"REWORD: {was}.", was) == ""
+    new = asks.parse_condition("REWORD: The owner can read the month's figures herself.", was)
+    assert new == "The owner can read the month's figures herself."
 
 
 def test_how_a_lead_answers_what_was_asked_for() -> None:
@@ -196,7 +242,7 @@ def test_an_ask_is_steered_on_at_once_and_seen_to_as_a_check_on_the_way(tmp_path
 
     team = [("lead", "Lena", "Lead"), ("ana", "Ana", "Bookkeeper")]
     plain = st.review_prompt(MISSION, record, team, {})
-    assert "ASKED:" not in plain and "AMEND:" not in plain
+    assert "ASKED:" not in plain
     asked = st.review_prompt(
         MISSION,
         record,
@@ -204,22 +250,18 @@ def test_an_ask_is_steered_on_at_once_and_seen_to_as_a_check_on_the_way(tmp_path
         {},
         asked="## 📣 What Olu, who set this mission, has asked for since\n1. WANTS ...",
         issuer="Olu",
-        amendable="- summary: The owner is sent a summary every week",
     )
     assert "What Olu, who set this mission, has asked for since" in asked
     assert "ASKED: <the number of something Olu wants> | <the member who sees to it>" in asked
-    assert "AMEND: <the id of a condition above>" in asked
-    assert "is not kept for later" in asked
+    assert "ASKED: <number> | SEEN | <where Olu can already see it done>" in asked
+    assert "STOPPED" not in asked and "AMEND" not in asked
+    assert "is not kept for later" in asked and "named in the line of the rest" in asked
     assert "a stage whose faults all wait on someone outside the team is not it" in asked
 
     review = st.parse_review(
-        "READY: NO\nFOCUS: 2\nASKED: 1 | Ana | 2\nASKED: 2 | STOPPED | 3.1, 3.2\n"
-        "AMEND: summary | The owner can read the month's figures whenever she looks.\n"
+        "READY: NO\nFOCUS: 2\nASKED: 1 | Ana | 2\nASKED: 3 | SEEN | the statements folder\n"
     )
-    assert review["asked"] == ["1 | Ana | 2", "2 | STOPPED | 3.1, 3.2"]
-    assert review["amend"] == [
-        ("summary", "The owner can read the month's figures whenever she looks.")
-    ]
+    assert review["asked"] == ["1 | Ana | 2", "3 | SEEN | the statements folder"]
 
     # One check stands for one ask, however often the lead names it.
     made = st.add_check(
@@ -241,6 +283,12 @@ def test_an_ask_is_steered_on_at_once_and_seen_to_as_a_check_on_the_way(tmp_path
     assert kept is not None and st.counts(kept)[2] == 0 and kept["waits"] == []
     assert "In order, or set aside: 3.1 (set aside), 3.2 (set aside)" in st.page(kept)
     assert "set aside, no more work goes to it: Olu said to stop it" in st.page(kept, full=True)
+    # What is set aside is not looked at again, and is not weighed against a stop again.
+    ok, why, _ = st.record_found(
+        tmp_path, "m-1", 3, 1, "ana", order="not-in-order", found="y" * 40, now=T0
+    )
+    assert not ok and "is set aside and gets no more work: Olu said to stop it" in why
+    assert [k for k, _ in st.open_checks(kept)] == ["1.1", "2.1"]
 
 
 def test_every_member_is_shown_what_was_asked_for_with_the_mission() -> None:
@@ -293,15 +341,21 @@ def test_what_the_setter_asks_for_becomes_a_members_work_and_what_they_stop_is_s
     tmp_path: Path,
 ) -> None:
     steer = (
-        "READY: NO\nFOCUS: 3\nWHY: The summary is not sent.\n"
+        "READY: NO\nFOCUS: 2\nWHY: Statements are missing.\n"
         "ASKED: 1 | Ana | 1\n"
-        "ASKED: 2 | STOPPED | 3.1, 3.2\n"
-        "AMEND: summary | The owner can read the month's figures herself whenever she looks.\n"
         "SAY: Statements are being gathered; the weekly summary is stopped.\n"
     )
     fab, asked = _fabric(
         tmp_path,
-        {"You steer.": steer},
+        {
+            "You steer.": steer,
+            "Which of these checks are about something Olu has said to stop": (
+                "ASIDE: 3.1 | 2\nASIDE: 3.2 | 2\nASIDE: 2.1 | 1\nASIDE: 9.9 | 2\n"
+            ),
+            "One of the mission's conditions": (
+                "REWORD: The owner can read the month's figures herself whenever she looks."
+            ),
+        },
         {
             "came first": "WANTS: every supplier statement on file before anything else",
             "Drop it": "STOP: sending the owner the weekly summary by email",
@@ -352,7 +406,12 @@ def test_what_the_setter_asks_for_becomes_a_members_work_and_what_they_stop_is_s
     steering = next(q for q in asked if "You steer." in q)
     assert "What Olu, who set this mission, has asked for since" in steering
     assert "I would have thought the supplier statements came first." in steering
-    assert "- summary: The owner is sent a summary of the books by email every week" in steering
+    # What Olu said to stop was taken off the way before she was asked where the work goes.
+    weighing = next(q for q in asked if "Which of these checks are about" in q)
+    assert asked.index(weighing) < asked.index(steering)
+    assert "3.1 summary sent" in weighing and "2. sending the owner the weekly summary" in weighing
+    assert "In order, or set aside: 3.1 (set aside), 3.2 (set aside)" in steering
+    assert "2. STOP (22 Nov): sending the owner the weekly summary by email" in steering
     live = st.of(tmp_path, "m-1")
     assert live is not None
     # What Olu wants is Ana's to see to, as a check on the way.
@@ -366,10 +425,32 @@ def test_what_the_setter_asks_for_becomes_a_members_work_and_what_they_stop_is_s
     assert [c["order"] for c in live["stages"][2]["checks"]] == ["set aside", "set aside"]
     ledger = asks.of(tmp_path, "m-1")
     assert asks.ask_of(ledger, 2)["state"] == asks.STOPPED
+    assert asks.ask_of(ledger, 2)["where"] == "3.1, 3.2"
+    # Only a stop sets a check aside: the one she named against something wanted stands.
+    assert live["stages"][1]["checks"][0].get("order") != "set aside"
     cond = ms.load(tmp_path)[0]["end_state"][0]
     assert cond["describe"].startswith("The owner can read the month's figures herself")
     assert cond["amended"][0]["by"] == "lead" and "sent a summary" in cond["amended"][0]["was"]
     assert "ana is to see to it (check 1.2" in fab._asks_block(mission)
+    # Weighed once: the next steer asks about no check or condition again,
+    # until a check is made that the stop has not been weighed against.
+    put = len(asked)
+    asyncio.run(fab._apply_stops(lead, mission))
+    assert len(asked) == put
+    records = st.load(tmp_path)
+    st.add_check(records["m-1"], 3, "the summary reached the owner's inbox", "ben")
+    st.save(tmp_path, records)
+    asyncio.run(fab._apply_stops(lead, mission))
+    assert len(asked) == put + 1 and "3.3 the summary reached" in asked[-1]
+    assert "3.1 summary sent" not in asked[-1]
+    # Nobody records on what was set aside.
+    fab._chat_whoami = lambda token: ("ben", "s")
+    refused = asyncio.run(
+        fab._ipc_stage_found(
+            token="t", stage=3, check=1, order="not-in-order", found="the summary is not sent " * 3
+        )
+    )
+    assert not refused["ok"] and "set aside" in refused["error"]
 
     # Ana looks, puts it right, and says it is there: the ask is answered by that, not a reply.
     fab._chat_whoami = lambda token: ("ana", "s")

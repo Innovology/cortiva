@@ -10260,20 +10260,100 @@ class Fabric:
                 )
         return len(_as.unread(_as.of(self.agents_dir, mid), mail))
 
-    def _amendable_conditions(self, mission: dict[str, Any]) -> str:
-        """The conditions a mission's lead may word again: those her team
-        proves or its setter confirms, and that are not yet met."""
+    def _amendable_conditions(self, mission: dict[str, Any]) -> list[tuple[str, str]]:
+        """(id, wording) of the conditions a mission's lead may word again:
+        those her team proves or its setter confirms, and that are not yet
+        met."""
         from cortiva.core import missions as _ms
 
         seen = (_ms.load_state(self.agents_dir).get(str(mission["mission_id"])) or {}).get(
             "conditions"
         ) or {}
-        lines = []
+        out: list[tuple[str, str]] = []
         for cond in mission.get("end_state") or []:
             kind = str((cond.get("check") or {}).get("type") or "http")
             if kind in ("team", "owner") and not (seen.get(str(cond["id"])) or {}).get("met"):
-                lines.append(f"- {cond['id']}: {cond.get('describe')}")
-        return "\n".join(lines)
+                out.append((str(cond["id"]), str(cond.get("describe") or "")))
+        return out
+
+    async def _apply_stops(self, lead: Agent, mission: dict[str, Any]) -> None:
+        """Take what whoever set the mission said to stop off the way: the
+        checks that are about it are set aside, and a condition that still
+        asks for it is worded again. One small question for the checks and
+        one for each condition, each asked once of what it has not yet been
+        asked about, so a stop goes on holding as new checks are made."""
+        from cortiva.core import asks as _as
+        from cortiva.core import missions as _ms
+        from cortiva.core import stages as _st
+
+        mid = str(mission["mission_id"])
+        ledger = _as.of(self.agents_dir, mid)
+        if not _as.stops(ledger):
+            return
+        issuer = self._mission_setter(mission)[0]
+        record = _st.of(self.agents_dir, mid) or {}
+        lines = dict(_st.open_checks(record))
+        todo = _as.unweighed(ledger, list(lines))
+        if todo:
+            answer = await self._ponder_as(
+                lead,
+                _as.aside_prompt(
+                    issuer, ledger, [lines[k] for k in todo], _st._mission_line(mission)
+                ),
+                _st.SYSTEM,
+            )
+            by_stop: dict[int, list[tuple[int, int]]] = {}
+            for n, k, stop_n in _as.parse_aside(answer):
+                stop = _as.ask_of(ledger, stop_n)
+                if f"{n}.{k}" in todo and stop is not None and stop.get("kind") == _as.STOP:
+                    by_stop.setdefault(stop_n, []).append((n, k))
+            taken: dict[int, list[str]] = {}
+            for stop_n, pairs in by_stop.items():
+                stop = _as.ask_of(ledger, stop_n) or {}
+                aside = _st.set_aside(
+                    self.agents_dir,
+                    mid,
+                    pairs,
+                    f"{issuer} said to stop: {str(stop.get('what'))[:120]}",
+                )
+                if aside:
+                    taken[stop_n] = [f"{a}.{b}" for a, b in aside]
+                    logger.info(
+                        "Asked: %s said to stop '%s'; %s sets aside %s, no more work goes to them",
+                        issuer,
+                        str(stop.get("what"))[:100],
+                        lead.id,
+                        ", ".join(taken[stop_n]),
+                    )
+            _as.mark_weighed(self.agents_dir, mid, todo, taken)
+            ledger = _as.of(self.agents_dir, mid)
+        if not self._owns_mission_register(lead, mission):
+            return
+        conds = dict(self._amendable_conditions(mission))
+        for cid in _as.conditions_unweighed(ledger, list(conds)):
+            answer = await self._ponder_as(
+                lead,
+                _as.condition_prompt(issuer, ledger, conds[cid], str(mission.get("title") or "")),
+                _st.SYSTEM,
+            )
+            wording = _as.parse_condition(answer, conds[cid])
+            if wording:
+                ok, why = _ms.amend(
+                    self.agents_dir, lead.id, condition=cid, describe=wording, mission_id=mid
+                )
+                logger.info(
+                    "Mission %s: %s %s condition %s on what %s said to stop: %s",
+                    mid,
+                    lead.id,
+                    "words again" if ok else "could not word again",
+                    cid,
+                    issuer,
+                    wording[:300] if ok else why,
+                )
+                if ok:
+                    self._emit("mission.amended", mission_id=mid, condition=cid, by=lead.id)
+                    self._mission_probed_at = 0.0
+            _as.mark_condition(self.agents_dir, mid, cid)
 
     def _stages_have(self, mission: dict[str, Any]) -> str:
         from cortiva.core import missions as _ms
@@ -10381,7 +10461,6 @@ class Fabric:
         """Ask the lead to steer from what the team found, and act on it:
         members turned to what comes first, further checks given."""
         from cortiva.core import asks as _as
-        from cortiva.core import missions as _ms
         from cortiva.core import stages as _st
 
         mid = str(mission["mission_id"])
@@ -10390,13 +10469,14 @@ class Fabric:
             return
         team = self._mission_team(mission)
         issuer = self._mission_setter(mission)[0]
+        # What whoever set the mission said to stop is taken off the way
+        # before the lead is asked where the work goes.
+        try:
+            await self._apply_stops(lead, mission)
+        except Exception:
+            logger.exception("could not apply what %s said to stop on %s", issuer, mid)
+        record = _st.of(self.agents_dir, mid) or record
         asked = self._asks_block(mission)
-        stops = any(
-            a.get("kind") == _as.STOP and a.get("state") in (_as.OPEN, _as.STOPPED)
-            for a in _as.of(self.agents_dir, mid).get("asks") or []
-        )
-        owns = self._owns_mission_register(lead, mission)
-        amendable = self._amendable_conditions(mission) if stops and owns else ""
         since = str(record.get("reviewed_at") or record.get("at") or "")
         finished = {aid: self._finished_since(aid, since)[-6:] for aid, _, _ in team}
         closed = ""
@@ -10421,7 +10501,6 @@ class Fabric:
                     self._what_is_held(lead),
                     asked,
                     issuer,
-                    amendable,
                 ),
                 _st.SYSTEM,
             )
@@ -10480,23 +10559,6 @@ class Fabric:
                     "can be seen" if word == "SEEN" else "will not be done",
                     rest[:200],
                 )
-            elif word == "STOPPED":
-                if ask.get("kind") != _as.STOP:
-                    continue
-                aside = _st.set_aside(
-                    self.agents_dir,
-                    mid,
-                    _as.refs(rest),
-                    f"{issuer} said to stop: {what}",
-                )
-                _as.answer(self.agents_dir, mid, n, _as.STOPPED, rest)
-                logger.info(
-                    "Asked: %s stops what %s said to stop (%s); no more work goes to %s",
-                    lead.id,
-                    issuer,
-                    what,
-                    ", ".join(f"{a}.{b}" for a, b in aside) or "no check named",
-                )
             elif ask.get("kind") == _as.WANTS:
                 who = self._member_named(said, team)
                 at = re.search(r"\d+", rest)
@@ -10522,23 +10584,6 @@ class Fabric:
                         what,
                         check.get("k"),
                     )
-        if review["amend"] and stops and owns:
-            for cid, wording in review["amend"][:2]:
-                ok, why = _ms.amend(
-                    self.agents_dir, lead.id, condition=cid, describe=wording, mission_id=mid
-                )
-                logger.info(
-                    "Mission %s: %s %s condition %s on what %s said to stop: %s",
-                    mid,
-                    lead.id,
-                    "words again" if ok else "could not word again",
-                    cid,
-                    issuer,
-                    wording[:200] if ok else why,
-                )
-                if ok:
-                    self._emit("mission.amended", mission_id=mid, condition=cid, by=lead.id)
-                    self._mission_probed_at = 0.0
         record = _st.of(self.agents_dir, mid) or record
         lead_name = self._lead_name(lead, team)
         holds = self._what_is_held(lead)

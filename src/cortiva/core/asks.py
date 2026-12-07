@@ -373,6 +373,21 @@ def _stands(ask: dict[str, Any], on: dict[int, str] | None = None) -> str:
     return seeing or "nobody is on it"
 
 
+def stops(record: dict[str, Any]) -> list[dict[str, Any]]:
+    """What the setter has said to stop. It stays in force: nothing is
+    done, checked or waited for toward it until they say otherwise."""
+    return [
+        a
+        for a in record.get("asks") or []
+        if isinstance(a, dict) and a.get("kind") == STOP and a.get("state") in (OPEN, STOPPED)
+    ]
+
+
+def _last(ask: dict[str, Any]) -> str:
+    again = [str(t.get("at") if isinstance(t, dict) else t) for t in ask.get("again") or []]
+    return max([str(ask.get("at") or ""), *again])
+
+
 def block(
     record: dict[str, Any],
     issuer: str,
@@ -383,54 +398,59 @@ def block(
 ) -> str:
     """What the setter has asked for since, and what has come of each.
     ``on`` says who is seeing to an ask, by its number. ``brief`` is for a
-    member's own context: what still stands, in few words."""
+    member's own context: what still stands, in few words.
+
+    What nobody is on comes first. Shown the oftenest-asked first, a lead
+    gave ten asks to members and left "thousands more articles", asked
+    once, in the line of the rest, where it stayed (Mini-2, 7 Dec 2026)."""
     rows = [a for a in record.get("asks") or [] if isinstance(a, dict)]
-    if not rows:
-        return ""
-
-    def last(ask: dict[str, Any]) -> str:
-        again = [str(t.get("at") if isinstance(t, dict) else t) for t in ask.get("again") or []]
-        return max([str(ask.get("at") or ""), *again])
-
-    # What they have asked for most often comes first, then what they asked
-    # for last; nothing still asked for is left out of sight.
-    standing = sorted(
-        (a for a in rows if a.get("state") == OPEN),
-        key=lambda a: (len(a.get("again") or []), last(a)),
-        reverse=True,
-    )
+    wants = [a for a in rows if a.get("kind") == WANTS and a.get("state") == OPEN]
+    halted = stops(record)
     answered = sorted(
-        (a for a in rows if a.get("state") != OPEN),
+        (a for a in rows if a.get("kind") == WANTS and a.get("state") != OPEN),
         key=lambda a: str(a.get("answered_at") or ""),
         reverse=True,
     )
-    if brief and not standing:
+    if not rows or (brief and not wants and not halted):
         return ""
+    seeing = on or {}
+    # Nobody on it first; then the oftenest asked; then the latest asked.
+    wants.sort(key=_last, reverse=True)
+    wants.sort(key=lambda a: (int(a["n"]) in seeing, -len(a.get("again") or [])))
     lines = [f"## 📣 What {issuer}, who set this mission, has asked for since", WORD]
     cut = 160 if brief else 320
-    told = standing[: (6 if brief else limit)]
+    told = wants[: (6 if brief else limit)]
     for a in told:
-        kind = "WANTS" if a.get("kind") == WANTS else "WANTS STOPPED"
         times = 1 + len(a.get("again") or [])
         often = f", asked {times} times" if times > 1 else ""
         lines.append(
-            f"{a['n']}. {kind} ({_times(a)}{often}): {a.get('what')} — in {issuer}'s "
-            f'words: "{str(a.get("said"))[:cut]}" — {_stands(a, on)}'
+            f"{a['n']}. WANTS ({_times(a)}{often}): {a.get('what')} — in {issuer}'s "
+            f'words: "{str(a.get("said"))[:cut]}" — {_stands(a, seeing)}'
         )
-    rest = standing[len(told) :]
+    rest = wants[len(told) :]
     if rest:
         lines.append(
             "Also asked for and still standing: "
             + "; ".join(
-                f"{a['n']}. {'' if a.get('kind') == WANTS else 'stop: '}"
-                f"{str(a.get('what'))[:80]} ({_day(last(a))})"
+                f"{a['n']}. {str(a.get('what'))[:80]} ({_day(_last(a))}; "
+                f"{'someone is on it' if int(a['n']) in seeing else 'nobody is on it'})"
                 for a in rest[:24]
             )
         )
+    if halted:
+        lines.append(
+            f"{issuer} has said to stop these. Nothing is done, checked or waited for "
+            "toward them, whatever the way as laid out says:"
+        )
+        for a in halted[-(6 if brief else 12) :]:
+            lines.append(
+                f"{a['n']}. STOP ({_times(a)}): {a.get('what')}"
+                + ("" if brief else f' — in {issuer}\'s words: "{str(a.get("said"))[:200]}"')
+            )
     if answered and not brief:
         lines.append("Answered:")
         for a in answered[:5]:
-            lines.append(f"{a['n']}. {str(a.get('what'))[:100]} — {_stands(a, on)[:220]}")
+            lines.append(f"{a['n']}. {str(a.get('what'))[:100]} — {_stands(a, seeing)[:220]}")
     return "\n".join(lines)
 
 
@@ -440,8 +460,6 @@ def answer_lines(issuer: str) -> str:
         f"ASKED: <the number of something {issuer} wants> | <the member who sees to it> | "
         "<the number of the stage it belongs to>\n"
         f"ASKED: <number> | SEEN | <where {issuer} can already see it done>\n"
-        f"ASKED: <number> | STOPPED | <for something {issuer} wants stopped: the numbers "
-        "of the checks on the way that get no more work because of it>\n"
         f"ASKED: <number> | NOT | <why it will not be done, as you will say it to "
         f"{issuer}>\n"
     )
@@ -449,17 +467,149 @@ def answer_lines(issuer: str) -> str:
 
 def answer_rule(issuer: str) -> str:
     return (
-        f"Everything {issuer} has asked for that nobody is on gets an ASKED line: the "
-        "member who sees to it and the stage it belongs to, or where it can already be "
-        "seen, or a plain no. That member looks at whether it is there and puts right "
-        f"what is not. What {issuer} wants stopped gets no more work, checks or waiting, "
-        "whatever the way as laid out says. What the mission's setter asks for is not "
-        "kept for later and does not wait for another stage to be in order."
+        f"Everything {issuer} wants that nobody is on gets an ASKED line, whether it is "
+        "told above in full or named in the line of the rest: the member who sees to it "
+        "and the stage it belongs to, or where it can already be seen, or a plain no. "
+        "That member looks at whether it is there and puts right what is not. What the "
+        "mission's setter asks for is not kept for later and does not wait for another "
+        "stage to be in order."
     )
 
 
+# ----------------------------------------------------------------------
+# What they said to stop, applied to the way
+# ----------------------------------------------------------------------
+
+
+def unweighed(record: dict[str, Any], keys: list[str]) -> list[str]:
+    """The checks (as '4.7') that some stop in force has not yet been
+    weighed against."""
+    standing = stops(record)
+    return [k for k in keys if any(k not in (a.get("weighed") or []) for a in standing)]
+
+
+def aside_prompt(issuer: str, record: dict[str, Any], checks: list[str], mission: str) -> str:
+    """One small question: which checks on the way are about something the
+    setter has said to stop? Asked to name them herself in her steer, a
+    lead wrote the number of a stage, nothing was set aside, and her next
+    sentence was about the thing she had just stopped (Mini-2, 7 Dec 2026)."""
+    said = "\n".join(
+        f'{a["n"]}. {a.get("what")} — "{str(a.get("said"))[:220]}" ({_day(str(a.get("at")))})'
+        for a in stops(record)
+    )
+    listed = "\n".join(checks)
+    return (
+        f"{mission}\n\n{issuer}, who set this mission, has said to stop these:\n{said}\n\n"
+        "These checks on your team's way are not in order, or not yet looked at:\n"
+        f"{listed}\n\n"
+        f"Which of these checks are about something {issuer} has said to stop? A check "
+        "is about it when putting that check in order would mean doing, mending, "
+        "delivering or waiting for the very thing they said to stop. A check about "
+        "something else that only mentions it is not.\n"
+        "Answer with one line for each such check, and nothing else:\n"
+        "ASIDE: <the check's number, as 4.7> | <the number of the stop it is about>\n"
+        "If none of them is, answer: NONE"
+    )
+
+
+def parse_aside(answer: str) -> list[tuple[int, int, int]]:
+    """(stage, check, stop number) for each check to be set aside."""
+    out: list[tuple[int, int, int]] = []
+    for raw in str(answer or "").splitlines():
+        line = raw.strip().lstrip("-*• ").strip().strip("*")
+        key, sep, said = line.partition(":")
+        if not sep or key.strip().strip("*").upper() != "ASIDE":
+            continue
+        which, _, stop = said.partition("|")
+        pair = re.search(r"(\d{1,2})\.(\d{1,3})", which)
+        n = re.search(r"\d+", stop)
+        if pair and n:
+            row = (int(pair.group(1)), int(pair.group(2)), int(n.group(0)))
+            if row not in out:
+                out.append(row)
+    return out
+
+
+def mark_weighed(
+    agents_dir: Path,
+    mission_id: str,
+    keys: list[str],
+    aside: dict[int, list[str]] | None = None,
+    *,
+    now: datetime | None = None,
+) -> None:
+    """Every stop in force has now been weighed against these checks; a
+    stop that set some aside says which."""
+    records = load(agents_dir)
+    record = records.get(str(mission_id)) or {}
+    stamp = _now(now).isoformat()
+    for a in stops(record):
+        seen: list[str] = a.setdefault("weighed", [])
+        seen += [k for k in keys if k not in seen]
+        del seen[:-400]
+        took = (aside or {}).get(int(a["n"])) or []
+        if took or a.get("state") == OPEN:
+            was = [w for w in str(a.get("where") or "").split(", ") if re.fullmatch(r"[\d.]+", w)]
+            a["state"] = STOPPED
+            a["where"] = ", ".join([*was, *[k for k in took if k not in was]])
+            a["answered_at"] = stamp
+    save(agents_dir, records)
+
+
+def condition_prompt(issuer: str, record: dict[str, Any], describe: str, title: str) -> str:
+    """One small question about one condition of the mission: does it, as
+    worded, still ask for something the setter has said to stop?"""
+    said = "\n".join(
+        f'{a["n"]}. {a.get("what")} — "{str(a.get("said"))[:220]}" ({_day(str(a.get("at")))})'
+        for a in stops(record)
+    )
+    return (
+        f"{issuer}, who set the mission '{title}', has said to stop these:\n{said}\n\n"
+        f'One of the mission\'s conditions, which your team proves, reads:\n"{describe}"\n\n'
+        f"Does this condition, as it is worded, still ask for something {issuer} has said "
+        "to stop? If it does, write it again without that part, keeping everything else "
+        "it asks for, in one full sentence.\n"
+        "Answer with one line and nothing else:\n"
+        "KEEP\n"
+        "or\n"
+        "REWORD: <the condition, worded again>"
+    )
+
+
+def parse_condition(answer: str, was: str) -> str:
+    """The condition worded again, or '' when it is kept as it is. A
+    rewording that says the same words again is not one."""
+    for raw in str(answer or "").splitlines():
+        line = raw.strip().lstrip("-*• ").strip()
+        key, sep, said = line.partition(":")
+        if sep and key.strip().strip("*").upper() == "REWORD":
+            new = " ".join(said.split()).strip('"“” ')
+            if (
+                len(new) >= 20
+                and _norm(new) != _norm(was)
+                and len(_norm(new)) < len(_norm(was)) + 40
+            ):
+                return new[:400]
+    return ""
+
+
+def conditions_unweighed(record: dict[str, Any], cids: list[str]) -> list[str]:
+    """The conditions some stop in force has not been weighed against."""
+    standing = stops(record)
+    return [c for c in cids if any(c not in (a.get("conditions") or []) for a in standing)]
+
+
+def mark_condition(agents_dir: Path, mission_id: str, cid: str) -> None:
+    records = load(agents_dir)
+    for a in stops(records.get(str(mission_id)) or {}):
+        seen: list[str] = a.setdefault("conditions", [])
+        if cid not in seen:
+            seen.append(cid)
+    save(agents_dir, records)
+
+
 def parse_answers(lines: list[str]) -> list[tuple[int, str, str]]:
-    """(number, who or SEEN/STOPPED/NOT, the rest) from the ASKED lines."""
+    """(number, who or SEEN/NOT, the rest) from the ASKED lines."""
     out: list[tuple[int, str, str]] = []
     for said in lines:
         bits = [b.strip().strip("<>") for b in str(said).split("|")]

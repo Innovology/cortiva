@@ -458,6 +458,21 @@ def add_check(
     return new
 
 
+def open_checks(record: dict[str, Any]) -> list[tuple[str, str]]:
+    """('4.7', a line about it) for each check that is not in order or not
+    yet looked at, and does not itself stand for something asked for: what
+    a stop may have to be weighed against."""
+    out: list[tuple[str, str]] = []
+    for st in record.get("stages") or []:
+        for c in st.get("checks") or []:
+            if c.get("ask") or c.get("order") in ("in order", "set aside"):
+                continue
+            key = f"{st['n']}.{c['k']}"
+            found = f" — last found: {_short(c.get('found'), 150)}" if c.get("found") else ""
+            out.append((key, f"{key} {_short(c.get('check'), 170)}{found}"))
+    return out
+
+
 def ask_checks(record: dict[str, Any]) -> dict[int, str]:
     """Who is seeing to each thing the setter asked for, by its number."""
     out: dict[int, str] = {}
@@ -670,6 +685,15 @@ def record_found(
     verdict = ORDERS.get(str(order or "").strip().lower().replace(" ", "-").replace("_", "-"))
     if verdict is None:
         return False, f"--order must be one of: {', '.join(ORDERS)}", []
+    if check.get("order") == "set aside":
+        return (
+            False,
+            (
+                f"check {n}.{k} is set aside and gets no more work: {check.get('aside')}. "
+                "Put your time into what is still asked for (`cortiva stage list`)"
+            ),
+            [],
+        )
     found = " ".join(str(found or "").split())
     if len(found) < 30:
         return False, "say what you saw, with figures and where each is from", []
@@ -927,14 +951,13 @@ def review_prompt(
     holds: str = "",
     asked: str = "",
     issuer: str = "",
-    amendable: str = "",
 ) -> str:
     """The steering ask: what was found, what each member did, what now.
     ``said`` is how the last stand-up closed, when one was held since;
     ``holds`` is what the team's page says it holds and does not;
     ``asked`` is what whoever set the mission (``issuer``) has asked for
-    since, and ``amendable`` the conditions of the mission the lead may
-    word again when one of them asks for what the setter has said to stop.
+    since. What they said to stop has been applied to the page before she
+    is asked.
 
     Steering without the setter's words in front of her, a lead put four
     days of her team's work into delivering a notification he had told
@@ -960,11 +983,6 @@ def review_prompt(
     ]
     if asked.strip():
         parts.append(asked.strip())
-    if amendable.strip():
-        parts.append(
-            "Conditions of the mission that your team proves, as they are worded "
-            f"now:\n{amendable.strip()}"
-        )
     parts.append(f"What each member finished since you last looked:\n{did}")
     if holds.strip():
         parts.append(
@@ -995,13 +1013,6 @@ def review_prompt(
         "OWN: <stage number> | <the member who does it> | <something the team can do "
         "itself, waiting on nobody, that makes that stage do better>\n"
         + (asked_lines if asked.strip() else "")
-        + (
-            f"AMEND: <the id of a condition above> | <that condition worded again in a "
-            f"full sentence, without what {issuer or 'whoever set the mission'} has said "
-            "to stop>\n"
-            if asked.strip() and amendable.strip()
-            else ""
-        )
         + "SAY: <where the mission stands, in two sentences, for the person who set it: only "
         "what was found above, with its figures>\n"
         "Give a TELL line only for a member who should change what they are doing, and a "
@@ -1029,7 +1040,6 @@ def parse_review(answer: str) -> dict[str, Any]:
         "own": [],
         "own_by": [],
         "asked": [],
-        "amend": [],
         "say": "",
     }
     for key, said in _lines(answer):
@@ -1067,11 +1077,6 @@ def parse_review(answer: str) -> dict[str, Any]:
                     out["own_by"].append((doer, int(m.group(0)), " ".join(text.split())[:240]))
         elif key == "ASKED":
             out["asked"].append(said[:500])
-        elif key == "AMEND":
-            cid, bar, text = said.partition("|")
-            cid = cid.strip().strip("<>`'\" ")
-            if bar and cid and len(text.strip()) >= 20:
-                out["amend"].append((cid, " ".join(text.split())[:400]))
         elif key == "CHECK":
             bits = [b.strip() for b in said.split("|")]
             if len(bits) >= 3:
