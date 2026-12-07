@@ -345,7 +345,9 @@ def test_what_the_setter_asks_for_becomes_a_members_work_and_what_they_stop_is_s
     )
     answers = {
         "You steer.": steer,
-        "Go through them one at a time": "1.1 | NO\n2.1 | NO\n3.1 | YES\n3.2 | YES\n9.9 | YES\n",
+        "These checks on your team's way are not in order": (
+            "1.1 | NO\n2.1 | NO\n3.1 | YES\n3.2 | YES\n9.9 | YES\n"
+        ),
         "One of the mission's conditions": (
             "REWORD: The owner can read the month's figures herself whenever she looks."
         ),
@@ -405,7 +407,7 @@ def test_what_the_setter_asks_for_becomes_a_members_work_and_what_they_stop_is_s
     assert "What Olu, who set this mission, has asked for since" in steering
     assert "I would have thought the supplier statements came first." in steering
     # What Olu said to stop was taken off the way before she was asked where the work goes.
-    weighing = next(q for q in asked if "Go through them one at a time" in q)
+    weighing = next(q for q in asked if "These checks on your team's way" in q)
     assert asked.index(weighing) < asked.index(steering)
     assert "3.1 summary sent" in weighing
     assert "took that as: stop sending the owner the weekly summary by email" in weighing
@@ -425,6 +427,9 @@ def test_what_the_setter_asks_for_becomes_a_members_work_and_what_they_stop_is_s
     ledger = asks.of(tmp_path, "m-1")
     assert asks.ask_of(ledger, 2)["state"] == asks.STOPPED
     assert asks.ask_of(ledger, 2)["where"] == "3.1, 3.2"
+    # What she said of the way before the stop changed it is not said again as it was:
+    # it was said afresh in the steer that followed.
+    assert live["why"] == "Statements are missing."
     # Only the checks she said yes to are set aside.
     assert live["stages"][1]["checks"][0].get("order") != "set aside"
     cond = ms.load(tmp_path)[0]["end_state"][0]
@@ -445,6 +450,20 @@ def test_what_the_setter_asks_for_becomes_a_members_work_and_what_they_stop_is_s
     asyncio.run(fab._apply_stops(lead, mission))
     assert len(asked) == put + 1 and "3.3 the summary reached" in asked[-1]
     assert "3.1 summary sent" not in asked[-1]
+    # What the team says it waits on for the stopped thing is dropped, and
+    # that alone does not bring the lead back to steer.
+    st.add_wait(tmp_path, "m-1", "the owner", "the mail key the weekly summary is sent with")
+    st.add_wait(tmp_path, "m-1", "the bank", "the mandate form for the new account")
+    answers["Your team says it is waiting on these"] = "0.1 | YES\n0.2 | NO\n"
+    stamped = asks.of(tmp_path, "m-1")["asked_at"]
+    asyncio.run(fab._apply_stops(lead, mission))
+    assert "0.1 waits on the owner: the mail key" in asked[-1]
+    left = st.of(tmp_path, "m-1")
+    assert left is not None and [w["who"] for w in left["waits"]] == ["the bank"]
+    assert asks.of(tmp_path, "m-1")["asked_at"] == stamped
+    put = len(asked)
+    asyncio.run(fab._apply_stops(lead, mission))
+    assert len(asked) == put
     # Nobody records on what was set aside.
     fab._chat_whoami = lambda token: ("ben", "s")
     refused = asyncio.run(

@@ -59,6 +59,7 @@ File, beside the agent directories: ``.mission_stages.json``.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from datetime import UTC, datetime
@@ -456,6 +457,47 @@ def add_check(
         new["ask"] = int(ask)
     checks.append(new)
     return new
+
+
+def _wait_key(row: dict[str, Any]) -> str:
+    said = f"{_norm(str(row.get('who')))}|{re.sub(r'[^a-z0-9]+', '', str(row.get('what')).lower())}"
+    return "w" + hashlib.sha1(said.encode("utf-8")).hexdigest()[:10]  # noqa: S324 - a name
+
+
+def standing_waits(record: dict[str, Any]) -> list[tuple[str, str]]:
+    """(a name for it, a line about it) for each thing the team says it
+    waits on from someone outside it."""
+    out: list[tuple[str, str]] = []
+    for w in _waits_standing(record):
+        if isinstance(w, dict) and str(w.get("what") or "").strip():
+            out.append(
+                (_wait_key(w), f"waits on {_short(w.get('who'), 60)}: {_short(w.get('what'), 220)}")
+            )
+    return out
+
+
+def drop_waits(agents_dir: Path, mission_id: str, keys: list[str]) -> int:
+    """No longer wait on these. Returns how many were dropped."""
+    records = load(agents_dir)
+    record = records.get(str(mission_id))
+    if record is None or not keys:
+        return 0
+    before = [w for w in record.get("waits") or [] if isinstance(w, dict)]
+    kept = [w for w in before if _wait_key(w) not in set(keys)]
+    record["waits"] = kept
+    save(agents_dir, records)
+    return len(before) - len(kept)
+
+
+def forget_steer(agents_dir: Path, mission_id: str) -> None:
+    """The way is not what it was when the lead last said where it stood:
+    what she said then is not said again as it was."""
+    records = load(agents_dir)
+    record = records.get(str(mission_id))
+    if record is not None and (record.get("why") or record.get("say")):
+        record["why"] = ""
+        record["say"] = ""
+        save(agents_dir, records)
 
 
 def open_checks(record: dict[str, Any]) -> list[tuple[str, str]]:

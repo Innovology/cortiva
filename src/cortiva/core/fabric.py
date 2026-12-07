@@ -10414,6 +10414,38 @@ class Fabric:
                         ", ".join(took),
                     )
                 _as.mark_weighed(self.agents_dir, mid, stop_n, todo, took)
+                stop = _as.ask_of(_as.of(self.agents_dir, mid), stop_n) or stop
+            # What the team says it waits on is weighed the same way. A
+            # wait dropped does not bring the lead back to steer: she would
+            # name it again, and be brought back again.
+            weighed_before = set(stop.get("weighed") or [])
+            waiting = [
+                (key, line)
+                for key, line in _st.standing_waits(_st.of(self.agents_dir, mid) or {})
+                if key not in weighed_before
+            ]
+            if waiting:
+                answer = await self._ponder_as(
+                    lead,
+                    _as.waits_prompt(
+                        issuer,
+                        stop,
+                        [f"0.{i} {line}" for i, (_key, line) in enumerate(waiting, 1)],
+                        said,
+                    ),
+                    _st.SYSTEM,
+                )
+                yes = {k for n0, k in _as.parse_aside(answer) if n0 == 0}
+                drop = [key for i, (key, _line) in enumerate(waiting, 1) if i in yes]
+                if _st.drop_waits(self.agents_dir, mid, drop):
+                    logger.info(
+                        "Asked: %s said to stop '%s'; the team no longer waits on: %s",
+                        issuer,
+                        what,
+                        "; ".join(line for key, line in waiting if key in drop)[:400],
+                    )
+                _as.mark_weighed(self.agents_dir, mid, stop_n, [key for key, _ in waiting], [])
+                stop = _as.ask_of(_as.of(self.agents_dir, mid), stop_n) or stop
             if not owns:
                 continue
             for cid, describe in self._amendable_conditions(
@@ -10447,6 +10479,7 @@ class Fabric:
                 stop = _as.ask_of(_as.of(self.agents_dir, mid), stop_n) or stop
         if changed:
             # The way is not what it was when the lead last looked.
+            _st.forget_steer(self.agents_dir, mid)
             _as.touch(self.agents_dir, mid)
 
     def _stages_have(self, mission: dict[str, Any]) -> str:
