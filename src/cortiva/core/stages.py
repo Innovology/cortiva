@@ -476,17 +476,22 @@ def standing_waits(record: dict[str, Any]) -> list[tuple[str, str]]:
     return out
 
 
-def drop_waits(agents_dir: Path, mission_id: str, keys: list[str]) -> int:
-    """No longer wait on these. Returns how many were dropped."""
+def note_waits(agents_dir: Path, mission_id: str, notes: dict[str, str]) -> int:
+    """Write beside each of these waits why it is not to be asked for
+    again. The wait is kept: whoever reads the page sees both what the team
+    said it waited on and what was said about it. Returns how many."""
     records = load(agents_dir)
     record = records.get(str(mission_id))
-    if record is None or not keys:
+    if record is None or not notes:
         return 0
-    before = [w for w in record.get("waits") or [] if isinstance(w, dict)]
-    kept = [w for w in before if _wait_key(w) not in set(keys)]
-    record["waits"] = kept
-    save(agents_dir, records)
-    return len(before) - len(kept)
+    done = 0
+    for w in record.get("waits") or []:
+        if isinstance(w, dict) and _wait_key(w) in notes and not w.get("stopped"):
+            w["stopped"] = notes[_wait_key(w)][:300]
+            done += 1
+    if done:
+        save(agents_dir, records)
+    return done
 
 
 def forget_steer(agents_dir: Path, mission_id: str) -> None:
@@ -498,6 +503,36 @@ def forget_steer(agents_dir: Path, mission_id: str) -> None:
         record["why"] = ""
         record["say"] = ""
         save(agents_dir, records)
+
+
+def went_on(
+    agents_dir: Path, mission_id: str, n: int, k: int, *, now: datetime | None = None
+) -> None:
+    """Going on with a check was put in its member's hands just now."""
+    records = load(agents_dir)
+    check = check_of(records.get(str(mission_id)) or {}, n, k)
+    if check is not None:
+        check["went_on_at"] = _now(now).isoformat()
+        save(agents_dir, records)
+
+
+def standing_still(
+    record: dict[str, Any], every_h: float, *, now: datetime | None = None
+) -> list[tuple[int, int, dict[str, Any]]]:
+    """(stage, check number, the check) for each check that stands for
+    something asked for, is not in order, and was not put back in its
+    member's hands in the last ``every_h`` hours."""
+    moment = _now(now)
+    out: list[tuple[int, int, dict[str, Any]]] = []
+    for st in record.get("stages") or []:
+        for c in st.get("checks") or []:
+            if not c.get("ask") or c.get("order") not in ("not in order", "could not tell"):
+                continue
+            since = _hours_since(str(c.get("went_on_at") or ""), moment)
+            if since is not None and since < every_h:
+                continue
+            out.append((int(st["n"]), int(c["k"]), c))
+    return out
 
 
 def open_checks(record: dict[str, Any]) -> list[tuple[str, str]]:
@@ -947,6 +982,7 @@ def page(record: dict[str, Any], *, for_member: str = "", full: bool = False) ->
             "Waiting on people outside the team (the lead carries these; nobody stops for them):",
             *[
                 f"- {w.get('who')}: {w.get('what') if full else _short(w.get('what'), PAGE_FOUND)}"
+                + (f" — {w['stopped']}" if w.get("stopped") else "")
                 for w in waits[:6]
             ],
         ]

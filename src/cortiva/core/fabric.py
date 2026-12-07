@@ -10167,6 +10167,7 @@ class Fabric:
                         await self._steer_stages(lead, m)
                         record = _st.of(self.agents_dir, mid) or record
                     self._place_checks(m, record)
+                    self._keep_asks_moving(m, _st.of(self.agents_dir, mid) or record)
                 except Exception:
                     logger.exception("stages failed for mission %s", mid)
 
@@ -10288,6 +10289,60 @@ class Fabric:
             if kind in ("team", "owner") and not (seen.get(str(cond["id"])) or {}).get("met"):
                 out.append((str(cond["id"]), str(cond.get("describe") or "")))
         return out
+
+    def _keep_asks_moving(self, mission: dict[str, Any], record: dict[str, Any]) -> int:
+        """Something whoever set the mission asked for never sits with
+        nobody working on it. Where its check is not in order and its
+        member holds no open work on it, going on is put in their hands,
+        every few hours at most. Returns how many were."""
+        from cortiva.core import asks as _as
+        from cortiva.core import stages as _st
+
+        mid = str(mission["mission_id"])
+        ledger = _as.of(self.agents_dir, mid)
+        if not ledger.get("asks"):
+            return 0
+        issuer = self._mission_setter(mission)[0]
+        team = self._mission_team(mission)
+        marks = (_st.CHECK_MARK, _st.FIX_MARK, _as.GO_ON_MARK)
+        given = 0
+        for n, k, check in _st.standing_still(record, _as.GO_ON_EVERY_H):
+            member = self.agents.get(str(check.get("who") or ""))
+            ask = _as.ask_of(ledger, int(check["ask"]))
+            if member is None or ask is None or ask.get("state") != _as.OPEN or ask.get("claim"):
+                continue
+            queue = member.task_queue.tasks if member.task_queue else []
+            if any(
+                t.status in ("pending", "in_progress")
+                and any((t.description or "").startswith(f"{mark} {n}.{k}:") for mark in marks)
+                for t in queue
+            ):
+                continue
+            # The last thing waited on from outside the team, if anything is.
+            outside = [
+                need
+                for need in check.get("needs") or []
+                if isinstance(need, dict) and not self._member_named(str(need.get("who")), team)
+            ]
+            who = str(outside[-1].get("who")) if outside else ""
+            what = str(outside[-1].get("what")) if outside else ""
+            if self._give_work(
+                member,
+                _as.go_on_text(ask, issuer, who, what, n, k, mid),
+                behind=(_st.CHECK_MARK,),
+            ):
+                _st.went_on(self.agents_dir, mid, n, k)
+                given += 1
+                logger.info(
+                    "Asked: what %s asked for (%s) stood still at %s.%s; going on with it "
+                    "is %s's work",
+                    issuer,
+                    str(ask.get("what"))[:120],
+                    n,
+                    k,
+                    member.id,
+                )
+        return given
 
     async def _weigh_claims(self, lead: Agent, mission: dict[str, Any]) -> None:
         """Have what a member says is there weighed against the setter's own
@@ -10415,37 +10470,6 @@ class Fabric:
                     )
                 _as.mark_weighed(self.agents_dir, mid, stop_n, todo, took)
                 stop = _as.ask_of(_as.of(self.agents_dir, mid), stop_n) or stop
-            # What the team says it waits on is weighed the same way. A
-            # wait dropped does not bring the lead back to steer: she would
-            # name it again, and be brought back again.
-            weighed_before = set(stop.get("weighed") or [])
-            waiting = [
-                (key, line)
-                for key, line in _st.standing_waits(_st.of(self.agents_dir, mid) or {})
-                if key not in weighed_before
-            ]
-            if waiting:
-                answer = await self._ponder_as(
-                    lead,
-                    _as.waits_prompt(
-                        issuer,
-                        stop,
-                        [f"0.{i} {line}" for i, (_key, line) in enumerate(waiting, 1)],
-                        said,
-                    ),
-                    _st.SYSTEM,
-                )
-                yes = {k for n0, k in _as.parse_aside(answer) if n0 == 0}
-                drop = [key for i, (key, _line) in enumerate(waiting, 1) if i in yes]
-                if _st.drop_waits(self.agents_dir, mid, drop):
-                    logger.info(
-                        "Asked: %s said to stop '%s'; the team no longer waits on: %s",
-                        issuer,
-                        what,
-                        "; ".join(line for key, line in waiting if key in drop)[:400],
-                    )
-                _as.mark_weighed(self.agents_dir, mid, stop_n, [key for key, _ in waiting], [])
-                stop = _as.ask_of(_as.of(self.agents_dir, mid), stop_n) or stop
             if not owns:
                 continue
             for cid, describe in self._amendable_conditions(
@@ -10481,6 +10505,36 @@ class Fabric:
             # The way is not what it was when the lead last looked.
             _st.forget_steer(self.agents_dir, mid)
             _as.touch(self.agents_dir, mid)
+        # What the team says it waits on is weighed against the stops too,
+        # all of them in one question. A wait that is for something stopped
+        # is kept and says so; it does not bring the lead back to steer.
+        ledger = _as.of(self.agents_dir, mid)
+        waits = _st.standing_waits(_st.of(self.agents_dir, mid) or {})
+        todo_w = set(_as.waits_unweighed(ledger, [key for key, _ in waits]))
+        waiting = [(key, line) for key, line in waits if key in todo_w]
+        if waiting:
+            answer = await self._ponder_as(
+                lead,
+                _as.waits_prompt(
+                    issuer,
+                    ledger,
+                    [f"{i}. {line}" for i, (_key, line) in enumerate(waiting, 1)],
+                    said,
+                ),
+                _st.SYSTEM,
+            )
+            notes: dict[str, str] = {}
+            for i, stop_n in _as.parse_waits(answer):
+                halted = _as.ask_of(ledger, stop_n)
+                if 1 <= i <= len(waiting) and halted is not None and halted in _as.stops(ledger):
+                    notes[waiting[i - 1][0]] = _as.stop_note(issuer, halted)
+            if _st.note_waits(self.agents_dir, mid, notes):
+                logger.info(
+                    "Asked: %s is not asked again for: %s",
+                    issuer,
+                    "; ".join(line for key, line in waiting if key in notes)[:400],
+                )
+            _as.mark_waits(self.agents_dir, mid, [key for key, _ in waiting])
 
     def _stages_have(self, mission: dict[str, Any]) -> str:
         from cortiva.core import missions as _ms
@@ -10988,7 +11042,7 @@ class Fabric:
             elif members:
                 continue  # their own to do
             else:
-                _st.note_need(self.agents_dir, mid, stage, check, said, what, agent.id)
+                fresh = _st.note_need(self.agents_dir, mid, stage, check, said, what, agent.id)
                 _st.add_wait(self.agents_dir, mid, said, what, by=agent.id, n=stage, k=check)
                 logger.info(
                     "Stages: %s has done their part at %s.%s; it waits on %s, outside the team: %s",
@@ -10998,9 +11052,44 @@ class Fabric:
                     said[:60],
                     what[:160],
                 )
+                # Something whoever set the mission asked for does not stand
+                # still on a question back: going on is the member's work.
+                went_on = False
+                held = _st.check_of(record, stage, check) or {}
+                if fresh and held.get("ask") and m is not None:
+                    from cortiva.core import asks as _as
+
+                    ask = _as.ask_of(_as.of(self.agents_dir, mid), int(held["ask"]))
+                    queue = agent.task_queue.tasks if agent.task_queue else []
+                    going = f"{_as.GO_ON_MARK} {stage}.{check}:"
+                    if ask is not None and not any(
+                        (t.description or "").startswith(going)
+                        and t.status in ("pending", "in_progress")
+                        for t in queue
+                    ):
+                        issuer = self._mission_setter(m)[0]
+                        went_on = self._give_work(
+                            agent,
+                            _as.go_on_text(ask, issuer, said, what, stage, check, mid),
+                            behind=(_st.CHECK_MARK,),
+                        )
+                        if went_on:
+                            _st.went_on(self.agents_dir, mid, stage, check)
+                            logger.info(
+                                "Asked: %s goes on with what %s asked for (%s) without "
+                                "waiting on %s",
+                                agent.id,
+                                issuer,
+                                str(ask.get("what"))[:120],
+                                said[:60],
+                            )
                 told.append(
-                    f"it is on the page as waiting on {said}, for your lead to carry; do "
-                    "meanwhile what your team can do itself"
+                    f"it is on the page as waiting on {said}, for your lead to carry; "
+                    + (
+                        "going on without the answer is now your next work"
+                        if went_on
+                        else "do meanwhile what your team can do itself"
+                    )
                 )
         if not told:
             return ""

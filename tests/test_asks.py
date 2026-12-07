@@ -450,20 +450,29 @@ def test_what_the_setter_asks_for_becomes_a_members_work_and_what_they_stop_is_s
     asyncio.run(fab._apply_stops(lead, mission))
     assert len(asked) == put + 1 and "3.3 the summary reached" in asked[-1]
     assert "3.1 summary sent" not in asked[-1]
-    # What the team says it waits on for the stopped thing is dropped, and
-    # that alone does not bring the lead back to steer.
+    # What the team says it waits on for the stopped thing is kept and says so,
+    # in Olu's words; that alone does not bring the lead back to steer.
     st.add_wait(tmp_path, "m-1", "the owner", "the mail key the weekly summary is sent with")
     st.add_wait(tmp_path, "m-1", "the bank", "the mandate form for the new account")
-    answers["Your team says it is waiting on these"] = "0.1 | YES\n0.2 | NO\n"
+    answers["Your team says it is waiting on these"] = "1 | S2\n2 | NONE\n3 | S9\n"
     stamped = asks.of(tmp_path, "m-1")["asked_at"]
     asyncio.run(fab._apply_stops(lead, mission))
-    assert "0.1 waits on the owner: the mail key" in asked[-1]
+    assert "1. waits on the owner: the mail key" in asked[-1]
+    assert (
+        'S2. sending the owner the weekly summary by email — wrote on 22 Nov: "Drop it' in asked[-1]
+    )
     left = st.of(tmp_path, "m-1")
-    assert left is not None and [w["who"] for w in left["waits"]] == ["the bank"]
+    assert left is not None and [w["who"] for w in left["waits"]] == ["the owner", "the bank"]
+    assert left["waits"][0]["stopped"].startswith(
+        'Olu said to stop what this is for (22 Nov: "Drop it'
+    )
+    assert "stopped" not in left["waits"][1]
+    assert "the mail key the weekly summary is sent with — Olu said to stop what" in st.page(left)
     assert asks.of(tmp_path, "m-1")["asked_at"] == stamped
     put = len(asked)
     asyncio.run(fab._apply_stops(lead, mission))
     assert len(asked) == put
+    assert asks.parse_waits("**6** | **S22**\n- 7. | NONE\n6 | S23\n8 | s 9") == [(6, 22), (8, 9)]
     # Nobody records on what was set aside.
     fab._chat_whoami = lambda token: ("ben", "s")
     refused = asyncio.run(
@@ -472,6 +481,61 @@ def test_what_the_setter_asks_for_becomes_a_members_work_and_what_they_stop_is_s
         )
     )
     assert not refused["ok"] and "set aside" in refused["error"]
+
+    # A question back to the one who asked does not hold the work: going on is hers.
+    fab._chat_whoami = lambda token: ("ana", "s")
+    back = asyncio.run(
+        fab._ipc_stage_found(
+            token="t",
+            stage=1,
+            check=2,
+            order="not-in-order",
+            found="Statements for 31 of 40 suppliers are on file; nine have sent none this year",
+            needs="Olu: say whether to file them by supplier or by month",
+        )
+    )
+    assert back["ok"] and "going on without the answer is now your next work" in back["text"]
+    going = [
+        t.description
+        for t in fab.agents["ana"].task_queue.tasks
+        if t.description.startswith("Go on without the answer 1.2:")
+    ]
+    assert len(going) == 1 and "Olu asked for this themselves (20 Nov)" in going[0]
+    assert 'You now wait on Olu for: "say whether to file them by supplier or by month"' in going[0]
+    assert "not a plan or a proposal for it" in going[0]
+    # Asked again in other words while that work is open, it is not given twice.
+    asyncio.run(
+        fab._ipc_stage_found(
+            token="t",
+            stage=1,
+            check=2,
+            order="not-in-order",
+            found="Still 31 of 40 on file; I have written to Olu about the filing order again",
+            needs="Olu: choose a filing order for the statements",
+        )
+    )
+    assert (
+        sum(
+            t.description.startswith("Go on without the answer 1.2:")
+            for t in fab.agents["ana"].task_queue.tasks
+        )
+        == 1
+    )
+
+    # While she holds that work, or was given it lately, it is not given again.
+    live = st.of(tmp_path, "m-1")
+    assert live is not None and fab._keep_asks_moving(mission, live) == 0
+    for t in fab.agents["ana"].task_queue.tasks:
+        t.status = "done"
+    assert fab._keep_asks_moving(mission, live) == 0
+    # Hours on, still not there and nothing of it in her hands: it is put back in them.
+    records = st.load(tmp_path)
+    st.check_of(records["m-1"], 1, 2)["went_on_at"] = "2026-12-01T00:00:00+00:00"
+    st.save(tmp_path, records)
+    assert fab._keep_asks_moving(mission, st.of(tmp_path, "m-1") or {}) == 1
+    latest = fab.agents["ana"].task_queue.tasks[0].description
+    assert latest.startswith("Go on without the answer 1.2:")
+    assert 'You now wait on Olu for: "choose a filing order for the statements"' in latest
 
     # Ana looks, puts it right, and says it is there: the ask is answered by that, not a reply.
     fab._chat_whoami = lambda token: ("ana", "s")

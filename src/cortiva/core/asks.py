@@ -518,22 +518,76 @@ def aside_prompt(issuer: str, stop: dict[str, Any], checks: list[str], mission: 
     )
 
 
-def waits_prompt(issuer: str, stop: dict[str, Any], waits: list[str], mission: str) -> str:
-    """The same question about what the team says it is waiting on. With
-    eleven checks set aside and the condition worded again, a lead's next
-    summary still said the mission waited on the two settings the stopped
-    notification needed, with a date by which the setter was to make them
-    (Mini-2, 7 Dec 2026)."""
+def waits_prompt(issuer: str, record: dict[str, Any], waits: list[str], mission: str) -> str:
+    """One question about what the team says it is waiting on: is any of it
+    for something the setter has said to stop? Every wait is answered.
+
+    With eleven checks set aside and the condition worded again, a lead's
+    next summary still said the mission waited on the two settings the
+    stopped notification needed, with a date by which the setter was to
+    make them. Put one stop at a time, the model also took a member's
+    question about how to produce more articles as being about "use OpenAI
+    for anything"; told a thing stopped is that thing and nothing wider,
+    and asked of all the stops at once, it named the one wait that was for
+    the stopped notification, twice running (Mini-2, 7 Dec 2026)."""
+    said = "\n".join(
+        f"S{a['n']}. {a.get('what')} — wrote on {_day(str(a.get('at')))}: "
+        f'"{str(a.get("said"))[:220]}"'
+        for a in stops(record)
+    )
     listed = "\n".join(waits)
     return (
-        f"{mission}\n\n{_stop_said(issuer, stop)}\n\n"
+        f"{mission}\n\n{issuer}, who set this mission, has said to stop these:\n{said}\n\n"
         "Your team says it is waiting on these, from people outside it:\n"
         f"{listed}\n\n"
-        f"Go through them one at a time. One is about the thing {issuer} said to stop "
-        "when what is waited for is that thing being done, delivered or made possible. "
-        "What is waited for toward something else is not.\n"
+        f"Go through them one at a time. One is about a thing {issuer} said to stop only "
+        "when what is waited for is that very thing being done, delivered or made "
+        "possible. Something that only shares a word with it is not: a thing said to "
+        "stop is that thing and nothing wider.\n"
         "Answer with one line for every one of them and nothing else:\n"
-        "<its number> | YES or NO"
+        "<its number> | <S and the number of the stop it is about, or NONE>"
+    )
+
+
+def parse_waits(answer: str) -> list[tuple[int, int]]:
+    """(the wait's number, the stop it is about) for each wait that is
+    about a stop."""
+    out: list[tuple[int, int]] = []
+    for raw in str(answer or "").splitlines():
+        m = re.match(
+            r"[-*•\s]*\**(\d{1,3})\**[.)]?\s*\|\s*\**\s*S\s*(\d{1,3})\b", raw.strip(), re.I
+        )
+        if m and all(int(m.group(1)) != i for i, _ in out):
+            out.append((int(m.group(1)), int(m.group(2))))
+    return out
+
+
+def waits_unweighed(record: dict[str, Any], keys: list[str]) -> list[str]:
+    """The waits (by name) not yet weighed against every stop in force."""
+    latest = max((int(a["n"]) for a in stops(record)), default=0)
+    seen = record.get("waits_weighed") or {}
+    return [k for k in keys if int(seen.get(k) or 0) < latest]
+
+
+def mark_waits(agents_dir: Path, mission_id: str, keys: list[str]) -> None:
+    records = load(agents_dir)
+    record = records.get(str(mission_id))
+    if record is None:
+        return
+    latest = max((int(a["n"]) for a in stops(record)), default=0)
+    seen: dict[str, int] = record.setdefault("waits_weighed", {})
+    for k in keys:
+        seen[k] = latest
+    for k in list(seen)[:-300]:
+        seen.pop(k, None)
+    save(agents_dir, records)
+
+
+def stop_note(issuer: str, stop: dict[str, Any]) -> str:
+    """What is written beside a wait that is for something stopped."""
+    return (
+        f"{issuer} said to stop what this is for ({_day(str(stop.get('at')))}: "
+        f'"{str(stop.get("said"))[:160]}"); it is not asked for again'
     )
 
 
@@ -822,6 +876,43 @@ def weighed(
         ask["weighed_no"] = {"by": by, "why": why[:300], "at": stamp}
     save(agents_dir, records)
     return ask
+
+
+GO_ON_MARK = "Go on without the answer"
+# Something asked for that is not yet there, with no work on it in its
+# member's hands, is put back in them this often and no oftener: kept
+# moving, not made into a stream of notes that nothing has changed.
+GO_ON_EVERY_H = 3.0
+
+
+def go_on_text(
+    ask: dict[str, Any], issuer: str, who: str, what: str, n: int, k: int, mission_id: str
+) -> str:
+    """The task that keeps something asked for moving while a question
+    about it is out.
+
+    Asked for "thousands more articles", a member counted fifteen, wrote
+    fifty-five outlines, sent them to the founder with three paths to
+    choose from, and waited. Nothing in what the founder had written needed
+    his choice before an article could be written (Mini-2, 7 Dec 2026)."""
+    waits = (
+        f'You now wait on {who} for: "{what[:240]}".'
+        if who.strip()
+        else "It is not there yet, nobody is waited on for it, and you hold no work on it."
+    )
+    return (
+        f"{GO_ON_MARK} {n}.{k}: {issuer} asked for this themselves ({_times(ask)}): "
+        f"{ask.get('what')}. {waits} A question back, "
+        "to the one who asked or to anyone else outside your team, does not hold the "
+        "work. Decide it yourself as you would if no answer ever came, and say which way "
+        f"you went and why where {issuer} will see it. Then make the next piece of the "
+        "thing itself, not a plan or a proposal for it, and put it on the real thing. An "
+        "answer, when it comes, corrects the course. If nothing at all can be made without "
+        "what you wait for (a secret, money, a signature), say exactly that and what you "
+        "tried. Then record what is there now: `cortiva stage found --mission "
+        f"{mission_id} --stage {n} --check {k} --order <in-order|not-in-order> --found "
+        '"<what you see>"`.'
+    )
 
 
 def check_wording(ask: dict[str, Any], issuer: str) -> str:
