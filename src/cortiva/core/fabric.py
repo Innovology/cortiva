@@ -10309,7 +10309,13 @@ class Fabric:
         """Hold each thing still asked for against what whoever set the
         mission has written since. Where they have said it is done, or no
         longer wanted, it is closed on their word and its check gets no
-        more work. A few asks a pass."""
+        more work. A few asks a pass.
+
+        The question is put twice, and an ask is closed only when the same
+        message is named both times. Trialled on a founder's real messages
+        (Mini-2, 7 Dec 2026), two asks he had settled were settled by the
+        same message every time; two he had not were "settled" by a
+        different message each run, or in one run and not the other."""
         from cortiva.core import asks as _as
         from cortiva.core import stages as _st
 
@@ -10324,12 +10330,20 @@ class Fabric:
         )
         title = str(mission.get("title") or "")
         for ask, later in _as.unsettled(ledger, mail)[: _as.SETTLE_AT_ONCE]:
-            by = _as.parse_settle(
-                await self._ponder_as(
-                    lead, _as.settle_prompt(issuer, ask, later, title), _st.SYSTEM
-                ),
-                len(later),
-            )
+            prompt = _as.settle_prompt(issuer, ask, later, title)
+            by = _as.parse_settle(await self._ponder_as(lead, prompt, _st.SYSTEM), len(later))
+            if by:
+                again = _as.parse_settle(
+                    await self._ponder_as(lead, prompt, _st.SYSTEM), len(later)
+                )
+                if again != by:
+                    logger.info(
+                        "Asked: whether what %s asked for (%s) is settled was not said the "
+                        "same way twice; it stands",
+                        issuer,
+                        str(ask.get("what"))[:120],
+                    )
+                    by = 0
             done = _as.settled(self.agents_dir, mid, int(ask["n"]), later, by, issuer)
             if not by or done is None:
                 continue

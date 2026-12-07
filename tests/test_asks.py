@@ -629,6 +629,32 @@ def test_what_the_setter_has_since_said_is_settled_is_closed_on_their_word(
     count = len(asked)
     asyncio.run(fab._settle_asks(lead, mission))
     assert len(asked) == count
+    # Named once and then named otherwise, it is not closed: the same message twice, or it stands.
+    asks.record_read(
+        tmp_path,
+        "m-1",
+        {
+            "key": "k8",
+            "at": "2026-11-14T09:00:00+00:00",
+            "to": ["ana"],
+            "subject": "s",
+            "words": "w",
+        },
+        [(asks.WANTS, "the month's ledger printed", 0)],
+    )
+    said = iter(["SETTLED: 1\n", "SETTLED: 2\n"])
+
+    async def wavering(agent, prompt: str, system: str, *, quick: bool = False) -> str:
+        asked.append(prompt)
+        return next(said)
+
+    steady = fab._ponder_as
+    fab._ponder_as = wavering
+    asyncio.run(fab._settle_asks(lead, mission))
+    fab._ponder_as = steady
+    assert len(asked) == count + 2
+    assert asks.ask_of(asks.of(tmp_path, "m-1"), 2)["state"] == asks.OPEN
+    count = len(asked)
     # What stands is held against what is written later, once, and not again until more is.
     answers["Does anything Olu wrote later say"] = "STANDS\n"
     asks.record_read(
@@ -645,7 +671,7 @@ def test_what_the_setter_has_since_said_is_settled_is_closed_on_their_word(
     )
     asyncio.run(fab._settle_asks(lead, mission))
     assert len(asked) == count + 1
-    two = asks.ask_of(asks.of(tmp_path, "m-1"), 2)
+    two = asks.ask_of(asks.of(tmp_path, "m-1"), 3)
     assert two["state"] == asks.OPEN and two["settle_seen"] == "2026-11-17T08:00:00+00:00"
     asyncio.run(fab._settle_asks(lead, mission))
     assert len(asked) == count + 1
