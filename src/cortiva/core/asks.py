@@ -549,6 +549,45 @@ def waits_prompt(issuer: str, record: dict[str, Any], waits: list[str], mission:
     )
 
 
+def told_prompt(issuer: str, record: dict[str, Any], lead_name: str, told: str) -> str:
+    """Asked of a member before they take up what their lead tells them:
+    is it toward something the setter has said to stop?
+
+    With the stopped notification's checks set aside and its condition
+    worded again, a lead still told her CTO, twice in an evening, to draft
+    the settings that notification needed, and each time it became a work
+    session (Mini-2, 7 Dec 2026)."""
+    said = "\n".join(
+        f"S{a['n']}. {a.get('what')} — wrote on {_day(str(a.get('at')))}: "
+        f'"{str(a.get("said"))[:220]}"'
+        for a in stops(record)
+    )
+    return (
+        f"{lead_name} asks you to do this next: {told.strip()}\n\n"
+        f"{issuer}, who set your mission, has said to stop these:\n{said}\n\n"
+        f"Would doing what you are asked be doing, or making possible, one of the very "
+        f"things {issuer} said to stop? A thing said to stop is that thing and nothing "
+        "wider; what only shares a word with it is not.\n"
+        "Answer with one line and nothing else:\n"
+        "STOPPED: <S and the number of the stop>\n"
+        "or\n"
+        "CLEAR"
+    )
+
+
+def parse_told(answer: str, record: dict[str, Any]) -> int:
+    """The number of the stop an instruction is toward, or 0."""
+    known = {int(a["n"]) for a in stops(record)}
+    for raw in str(answer or "").splitlines():
+        line = raw.strip().lstrip("-*• ").strip("* ")
+        if line.upper().startswith("CLEAR"):
+            return 0
+        m = re.match(r"STOPPED\W{0,6}S?\s*(\d{1,3})", line, re.I)
+        if m and int(m.group(1)) in known:
+            return int(m.group(1))
+    return 0
+
+
 def parse_waits(answer: str) -> list[tuple[int, int]]:
     """(the wait's number, the stop it is about) for each wait that is
     about a stop."""

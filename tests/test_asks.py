@@ -301,6 +301,10 @@ def test_every_member_is_shown_what_was_asked_for_with_the_mission() -> None:
     assert "Work that moves no condition" not in shown
 
 
+def _descriptions(fab, who: str) -> list[str]:
+    return [t.description for t in fab.agents[who].task_queue.tasks]
+
+
 def _fabric(tmp_path: Path, answers: dict[str, str], reads: dict[str, str]):
     from cortiva.core.fabric import Fabric
 
@@ -450,6 +454,29 @@ def test_what_the_setter_asks_for_becomes_a_members_work_and_what_they_stop_is_s
     asyncio.run(fab._apply_stops(lead, mission))
     assert len(asked) == put + 1 and "3.3 the summary reached" in asked[-1]
     assert "3.1 summary sent" not in asked[-1]
+    # Told to do the stopped thing, a member does not take it up, and the lead is shown why.
+    answers["You steer."] = (
+        "READY: NO\nFOCUS: 2\nWHY: Statements are missing.\n"
+        "ASKED: 1 | Ben | 3\n"
+        "TELL: Ben | Send Olu the weekly summary by email today.\n"
+        "TELL: Ana | Match the fourteen unmatched bank lines.\n"
+        "SAY: Statements are being gathered.\n"
+    )
+    answers["asks you to do this next: Send Olu the weekly summary"] = "STOPPED: S2\n"
+    answers["asks you to do this next: Match the fourteen"] = "CLEAR\n"
+    asyncio.run(fab._steer_stages(lead, mission))
+    assert not any("weekly summary by email today" in t for t in _descriptions(fab, "ben"))
+    assert any("Match the fourteen unmatched bank lines" in t for t in _descriptions(fab, "ana"))
+    after = st.of(tmp_path, "m-1")
+    assert after is not None and after["not_taken_up"][-1]["who"] == "ben"
+    assert (
+        'Told by lead and not taken up:\n- ben: "Send Olu the weekly summary by email today."'
+        in (st.page(after))
+    )
+    assert "Olu said to stop this" in st.page(after)
+    # Named again by the lead, what Ana is already seeing to stays hers.
+    assert st.check_of(after, 1, 2)["who"] == "ana"
+
     # What the team says it waits on for the stopped thing is kept and says so,
     # in Olu's words; that alone does not bring the lead back to steer.
     st.add_wait(tmp_path, "m-1", "the owner", "the mail key the weekly summary is sent with")

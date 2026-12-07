@@ -494,6 +494,28 @@ def note_waits(agents_dir: Path, mission_id: str, notes: dict[str, str]) -> int:
     return done
 
 
+def not_taken_up(
+    agents_dir: Path, mission_id: str, who: str, told: str, why: str, *, now: datetime | None = None
+) -> None:
+    """Keep, for the lead's next look, what a member did not take up and
+    why: the last few."""
+    records = load(agents_dir)
+    record = records.get(str(mission_id))
+    if record is None:
+        return
+    rows: list[dict[str, str]] = record.setdefault("not_taken_up", [])
+    rows.append(
+        {
+            "who": who,
+            "told": _short(told, 200),
+            "why": _short(why, 260),
+            "at": _now(now).isoformat(),
+        }
+    )
+    del rows[:-4]
+    save(agents_dir, records)
+
+
 def forget_steer(agents_dir: Path, mission_id: str) -> None:
     """The way is not what it was when the lead last said where it stood:
     what she said then is not said again as it was."""
@@ -967,6 +989,13 @@ def page(record: dict[str, Any], *, for_member: str = "", full: bool = False) ->
             f"As {lead} last steered ({_when(str(record['reviewed_at']))}): {ready}."
             + (f" The work goes first to stage {focus['n']}, {focus['name']}." if focus else "")
             + (f" {record.get('why')}" if record.get("why") else ""),
+        ]
+    refused = [r for r in record.get("not_taken_up") or [] if isinstance(r, dict)]
+    if refused:
+        lines += [
+            "",
+            f"Told by {lead} and not taken up:",
+            *[f'- {r.get("who")}: "{r.get("told")}" — {r.get("why")}' for r in refused[-4:]],
         ]
     waits = _waits_standing(record)
     if waits and not full:

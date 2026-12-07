@@ -10520,6 +10520,11 @@ class Fabric:
         for stop_n in standing:
             stop = _as.ask_of(_as.of(self.agents_dir, mid), stop_n) or {}
             what = str(stop.get("what"))[:120]
+            # The first time a stop is applied the way changes under the
+            # lead and she looks again. A check made later and set aside
+            # does not bring her back: she made one at each steer, each was
+            # set aside, and each brought her back to make another.
+            first = stop.get("state") == _as.OPEN
             lines = dict(_st.open_checks(_st.of(self.agents_dir, mid) or {}))
             todo = _as.unweighed(stop, list(lines))
             if todo:
@@ -10532,7 +10537,7 @@ class Fabric:
                 aside = _st.set_aside(self.agents_dir, mid, pairs, f"{issuer} said to stop: {what}")
                 took = [f"{a}.{b}" for a, b in aside]
                 if took:
-                    changed = True
+                    changed = changed or first
                     logger.info(
                         "Asked: %s said to stop '%s'; %s sets aside %s, no more work goes to them",
                         issuer,
@@ -10821,6 +10826,19 @@ class Fabric:
                 live = records.get(mid)
                 if live is None:
                     continue
+                # Someone is on it already: it stays theirs. Named again at
+                # each steer, an ask changed hands each time.
+                holder = next(
+                    (
+                        str(c.get("who") or "")
+                        for st_ in live.get("stages") or []
+                        for c in st_.get("checks") or []
+                        if int(c.get("ask") or 0) == n and c.get("order") != "set aside"
+                    ),
+                    "",
+                )
+                if holder in self.agents:
+                    continue
                 wording = _as.check_wording(ask, issuer)
                 check = None
                 for stage_n in (int(at.group(0)) if at else 0, int(live.get("focus") or 0), 1):
@@ -10850,6 +10868,33 @@ class Fabric:
             if member is None or (who, text) in turned:
                 return
             turned.add((who, text))
+            # What whoever set the mission said to stop is not taken up,
+            # whoever asks for it.
+            ledger = _as.of(self.agents_dir, mid)
+            if _as.stops(ledger):
+                try:
+                    toward = _as.parse_told(
+                        await self._ponder_as(
+                            member, _as.told_prompt(issuer, ledger, lead_name, text), _st.SYSTEM
+                        ),
+                        ledger,
+                    )
+                except Exception:
+                    logger.debug("could not ask %s whether it was stopped", who, exc_info=True)
+                    toward = 0
+                halted = _as.ask_of(ledger, toward) if toward else None
+                if halted is not None:
+                    why = f"{issuer} said to stop this ({_as.stop_note(issuer, halted)})"
+                    _st.not_taken_up(self.agents_dir, mid, who, text, why)
+                    logger.info(
+                        "Asked: %s does not take up what %s asked, since %s said to stop '%s': %s",
+                        who,
+                        lead.id,
+                        issuer,
+                        str(halted.get("what"))[:100],
+                        text[:200],
+                    )
+                    return
             # The one told to do a thing says whether it can be done.
             if holds:
                 try:
