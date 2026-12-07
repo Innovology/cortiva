@@ -5334,8 +5334,16 @@ class Fabric:
         Another route is not the floor's to take. A station is the route
         already built; on 20 November two members' "another route" tasks
         were taken by the station that submits the form, which answered each
-        by submitting it again."""
+        by submitting it again.
+
+        Nor is a yes a colleague waits on, or going on with something asked
+        for. On 7 December a member's station took "Waits on your yes:
+        approve and merge" four times in two hours, answered each with a
+        list of the open pull requests, and the task was closed each time
+        with nothing approved."""
+        from cortiva.core import asks as _as
         from cortiva.core import routes as _rt
+        from cortiva.core import stages as _st
 
         if (task.description or "").startswith(
             (
@@ -5345,9 +5353,11 @@ class Fabric:
                 _rt.SEE_MARK,
                 "Look behind the number",
                 "Clean what is counted",
-                "Check what is already there",
-                "Put in order",
-                "Steering",
+                _st.CHECK_MARK,
+                _st.FIX_MARK,
+                _st.STEER_MARK,
+                _st.YES_MARK,
+                _as.GO_ON_MARK,
             )
         ):
             return False

@@ -804,3 +804,22 @@ def test_the_page_stays_short_however_long_the_way_has_been_walked(tmp_path: Pat
     assert "finding 41:" in held and "finding 20:" not in held
     assert theirs.count("NOT IN ORDER") > held.count("NOT IN ORDER")
     assert ("finding 41: " + "the same thing seen again " * 30).strip() in whole
+
+
+def test_a_station_does_not_take_a_yes_someone_waits_on_or_going_on_with_an_ask(
+    tmp_path: Path,
+) -> None:
+    from cortiva.core.agent import Task
+    from cortiva.core.fabric import Fabric
+
+    fab = Fabric.__new__(Fabric)
+    agent = SimpleNamespace(id="yuki", directory=tmp_path / "yuki")
+    for said in (
+        f"{st.YES_MARK} 2.13: approve and merge PR 467. Amara has done their part",
+        f"{asks.GO_ON_MARK} 2.15: Olu asked for this themselves (23 Nov): more articles",
+        f"{st.CHECK_MARK} 2.1: codes match",
+        f"{st.FIX_MARK} 2.1: recode the 41 entries",
+        f"{st.STEER_MARK} of your own: merge the four",
+    ):
+        # Refused before any station is looked for: these are done by hand, on the real thing.
+        assert asyncio.run(fab._run_through_station(agent, Task(id="t", description=said))) is False
