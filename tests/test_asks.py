@@ -123,11 +123,36 @@ def test_each_message_is_read_alone_and_a_repeat_is_counted_not_listed_twice(
     assert "What Olu, who set this mission, has asked for since" in shown
     assert "asked 2 times" in shown and "ana is to see to it (check 1.2" in shown
     assert "2. WANTS STOPPED" in shown and "nobody is on it" in shown
+    # Asked twice, it comes ahead of what was asked once and later.
+    assert shown.index("1. WANTS") < shown.index("2. WANTS STOPPED")
+    # Nothing still asked for is out of sight, however many there are.
+    many = {
+        "asks": [
+            {
+                "n": i,
+                "kind": asks.WANTS,
+                "what": f"thing {i}",
+                "said": "x",
+                "at": f"2026-11-{i:02d}T08:00:00+00:00",
+                "again": [],
+                "state": asks.OPEN,
+            }
+            for i in range(1, 21)
+        ]
+    }
+    crowded = asks.block(many, "Olu", limit=4)
+    assert "20. WANTS" in crowded and "17. WANTS" in crowded and "16. WANTS" not in crowded
+    assert "Also asked for and still standing: 16. thing 16 (16 Nov); 15. thing 15" in crowded
+    assert "1. thing 1 (1 Nov)" in crowded
     assert "A reply is not the thing asked for" in shown
     # A member is shown only what still stands.
     asks.answer(tmp_path, "m-1", 2, asks.STOPPED, "3.1", now=T0)
+    whole = asks.block(asks.of(tmp_path, "m-1"), "Olu")
+    assert (
+        "Answered:" in whole and "sending the owner the weekly summary by email — stopped" in whole
+    )
     brief = asks.block(asks.of(tmp_path, "m-1"), "Olu", brief=True)
-    assert "1. WANTS" in brief and "WANTS STOPPED" not in brief
+    assert "1. WANTS" in brief and "weekly summary" not in brief
 
 
 def test_how_a_lead_answers_what_was_asked_for() -> None:
@@ -301,8 +326,22 @@ def test_what_the_setter_asks_for_becomes_a_members_work_and_what_they_stop_is_s
     assert asyncio.run(fab._read_asks(lead, mission)) == 0
     ledger = asks.of(tmp_path, "m-1")
     assert [(a["n"], a["kind"]) for a in ledger["asks"]] == [(1, asks.WANTS), (2, asks.STOP)]
+    # A reader that does not answer holds nothing up: the lead steers on what was read.
+    _mail(tmp_path, "ana", "a9", "2026-11-24T08:00:00+00:00", "Re: Later", "One more thing....")
+
+    async def silent(prompt: str) -> str:
+        raise TimeoutError("no answer")
+
+    answering = fab._asks_reader
+    fab._asks_reader = lambda lead: silent
+    assert asyncio.run(fab._read_asks(lead, mission)) == 0
+    assert len(asks.of(tmp_path, "m-1")["read"]) == 3
+    fab._asks_reader = answering
+    assert asyncio.run(fab._read_asks(lead, mission)) == 0
+    ledger = asks.of(tmp_path, "m-1")
+    assert len(ledger["read"]) == 4 and len(ledger["asks"]) == 2
     # Read once: a second pass asks nothing of the reader.
-    assert asyncio.run(fab._read_asks(lead, mission)) == 0 and len(ledger["read"]) == 3
+    assert asyncio.run(fab._read_asks(lead, mission)) == 0 and len(ledger["read"]) == 4
     live = st.of(tmp_path, "m-1")
     assert live is not None and st.review_due(live, asked_at=ledger["asked_at"])
     # Every member has it in front of them with the mission, in few words.

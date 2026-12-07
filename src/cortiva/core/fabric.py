@@ -10218,7 +10218,9 @@ class Fabric:
     async def _read_asks(self, lead: Agent, mission: dict[str, Any]) -> int:
         """Read what whoever set the mission has written to its team and
         nobody has yet read for what it asks: a few messages a pass.
-        Returns how many are still to be read."""
+        Returns how many are still to be read and can be: when the reader
+        does not answer, the lead steers on what has been read, and the
+        rest is read when it does."""
         from cortiva.core import asks as _as
 
         mid = str(mission["mission_id"])
@@ -10236,21 +10238,22 @@ class Fabric:
             try:
                 items = await _as.read(ask, issuer, message, _as.of(self.agents_dir, mid), title)
             except Exception:
-                # The reader is not answering: the message stays unread.
+                # The reader is not answering: the message stays unread,
+                # and nothing waits on it.
                 logger.warning(
                     "Asked: could not read what %s wrote on %s",
                     issuer,
                     str(message.get("at"))[:16],
                     exc_info=True,
                 )
-                break
+                return 0
             for a in _as.record_read(self.agents_dir, mid, message, items):
                 times = 1 + len(a.get("again") or [])
                 logger.info(
                     "Asked: %s %s%s (wrote to %s, %s): %s",
                     issuer,
                     "wants" if a.get("kind") == _as.WANTS else "wants stopped",
-                    f", for the {times}th time" if times > 1 else "",
+                    f", asked {times} times now" if times > 1 else "",
                     ", ".join(message.get("to") or []),
                     str(message.get("at"))[:16],
                     str(a.get("what"))[:200],

@@ -385,16 +385,31 @@ def block(
     ``on`` says who is seeing to an ask, by its number. ``brief`` is for a
     member's own context: what still stands, in few words."""
     rows = [a for a in record.get("asks") or [] if isinstance(a, dict)]
-    if brief:
-        rows = [a for a in rows if a.get("state") == OPEN]
     if not rows:
         return ""
-    # What is still asked for comes first, the oftenest asked ahead; what
-    # was answered stays in sight of the one who steers.
-    rows.sort(key=lambda a: (a.get("state") != OPEN, -len(a.get("again") or []), int(a["n"])))
+
+    def last(ask: dict[str, Any]) -> str:
+        again = [str(t.get("at") if isinstance(t, dict) else t) for t in ask.get("again") or []]
+        return max([str(ask.get("at") or ""), *again])
+
+    # What they have asked for most often comes first, then what they asked
+    # for last; nothing still asked for is left out of sight.
+    standing = sorted(
+        (a for a in rows if a.get("state") == OPEN),
+        key=lambda a: (len(a.get("again") or []), last(a)),
+        reverse=True,
+    )
+    answered = sorted(
+        (a for a in rows if a.get("state") != OPEN),
+        key=lambda a: str(a.get("answered_at") or ""),
+        reverse=True,
+    )
+    if brief and not standing:
+        return ""
     lines = [f"## 📣 What {issuer}, who set this mission, has asked for since", WORD]
     cut = 160 if brief else 320
-    for a in rows[: (6 if brief else limit)]:
+    told = standing[: (6 if brief else limit)]
+    for a in told:
         kind = "WANTS" if a.get("kind") == WANTS else "WANTS STOPPED"
         times = 1 + len(a.get("again") or [])
         often = f", asked {times} times" if times > 1 else ""
@@ -402,6 +417,20 @@ def block(
             f"{a['n']}. {kind} ({_times(a)}{often}): {a.get('what')} — in {issuer}'s "
             f'words: "{str(a.get("said"))[:cut]}" — {_stands(a, on)}'
         )
+    rest = standing[len(told) :]
+    if rest:
+        lines.append(
+            "Also asked for and still standing: "
+            + "; ".join(
+                f"{a['n']}. {'' if a.get('kind') == WANTS else 'stop: '}"
+                f"{str(a.get('what'))[:80]} ({_day(last(a))})"
+                for a in rest[:24]
+            )
+        )
+    if answered and not brief:
+        lines.append("Answered:")
+        for a in answered[:5]:
+            lines.append(f"{a['n']}. {str(a.get('what'))[:100]} — {_stands(a, on)[:220]}")
     return "\n".join(lines)
 
 
