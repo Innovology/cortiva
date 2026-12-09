@@ -8769,7 +8769,36 @@ class Fabric:
                 continue
             key = _task_key(w["item"])
             same = [t for t in agent.task_queue.tasks if _task_key(t.description) == key]
-            if any(t.status in ("pending", "in_progress", "acknowledged") for t in same):
+            hours = _lg.hours_since(str(w.get("since") or "")) or 0.0
+            # A colleague's finished work that waits on this person's look
+            # comes before their own next thing, and so does a step owed
+            # for hours. The one member whose approval every merge needs
+            # had five reviews at the foot of her list for two and a half
+            # hours, behind errands that arrived later, among them the home
+            # page and the week's article the setter had asked for (Mini-2,
+            # 9 Dec 2026).
+            first = (
+                w.get("kind") in ("review", "review_again")
+                or hours * 3600.0 >= self._GITHUB_HEAD_AFTER_S
+            )
+            listed = [t for t in same if t.status in ("pending", "in_progress", "acknowledged")]
+            if listed:
+                at_foot = all(t.status == "pending" and t.priority < 2 for t in listed)
+                if first and at_foot and now >= mine.get("head:" + w["key"], 0.0):
+                    raised = self._plan_with_arrivals(
+                        agent, f"NOW: {w['item']}", limit=1, why="GitHub waits"
+                    )
+                    if raised is not None:
+                        mine["head:" + w["key"]] = now + self._GITHUB_STRUCK_EVERY_S
+                        agent.update_plan(raised)
+                        self._write_plan(agent)
+                        self._last_plan_ts[agent.id] = time.time()
+                        logger.info(
+                            "GitHub waits on %s: %s was at the foot of the list, moved to the head",
+                            agent.id,
+                            w["key"],
+                        )
+                        return True
                 continue
             mine[w["key"]] = now + self._GITHUB_PLACE_EVERY_S
             if same:
@@ -8785,8 +8814,7 @@ class Fabric:
                     why="it was ticked done and GitHub still shows it owed",
                 )
             else:
-                hours = _lg.hours_since(str(w.get("since") or "")) or 0.0
-                verb = "NOW" if hours * 3600.0 >= self._GITHUB_HEAD_AFTER_S else "ADD"
+                verb = "NOW" if first else "ADD"
                 placed = self._plan_with_arrivals(
                     agent, f"{verb}: {w['item']}", limit=1, why="GitHub waits"
                 )

@@ -140,9 +140,11 @@ async def test_the_step_owed_is_placed_by_the_system_and_goes_to_a_work_session(
 ) -> None:
     f, agent = _rig(tmp_path, monkeypatch, [_AGAIN])
     assert await f._place_what_github_waits_for(agent) is True
-    last = agent.task_queue.tasks[-1]
-    assert last.status == "pending" and "o/r#346" in last.description
-    assert f._is_terminal_task(last.description)
+    # A colleague's work waits on this look: it is at the head, not behind what she has.
+    first = agent.task_queue.tasks[0]
+    assert first.status == "pending" and "o/r#346" in first.description
+    assert "- [ ] **[CRITICAL]** o/r#346" in agent.read_identity("plan")
+    assert f._is_terminal_task(first.description)
     # Already open on the checklist: nothing is added beside it.
     n = len(agent.task_queue.tasks)
     assert await f._place_what_github_waits_for(agent) is False
@@ -155,7 +157,7 @@ async def test_ticked_while_github_still_shows_it_owed_it_is_opened_again_within
 ) -> None:
     f, agent = _rig(tmp_path, monkeypatch, [_AGAIN])
     await f._place_what_github_waits_for(agent)
-    item = agent.task_queue.tasks[-1]
+    item = next(t for t in agent.task_queue.tasks if "o/r#346" in t.description)
     item.status = "done"
     assert await f._place_what_github_waits_for(agent) is False  # placed minutes ago
     f._github_placed["cto"].clear()  # an hour later
@@ -170,7 +172,7 @@ async def test_a_clear_checklist_takes_what_github_waits_for_before_the_model_is
 ) -> None:
     f, agent = _rig(tmp_path, monkeypatch, [_AGAIN])
     await f._replan_light(agent, [], idle=True)
-    assert "o/r#346" in agent.task_queue.tasks[-1].description
+    assert any("o/r#346" in t.description and t.status == "pending" for t in agent.task_queue.tasks)
 
 
 def test_the_reviewer_who_lands_a_colleagues_pull_request_keeps_the_task(
@@ -321,6 +323,50 @@ async def test_a_step_owed_for_hours_goes_to_the_head_even_when_the_checklist_is
     assert await f._place_what_github_waits_for(agent, leading=False) is True
     assert "o/r#346" in agent.task_queue.tasks[0].description
     assert "- [ ] **[CRITICAL]** o/r#346" in agent.read_identity("plan")
+
+
+@pytest.mark.asyncio
+async def test_a_review_left_at_the_foot_of_the_list_is_moved_to_the_head(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Mini-2, 9 Dec 2026: five reviews sat at the foot of the list of the one
+    member whose approval every merge needs, behind errands that came later."""
+    review = {
+        **_AGAIN,
+        "key": "o/r#509:review",
+        "kind": "review",
+        "number": 509,
+        "item": "o/r#509 (amara's: bold home page hero) waits for your review: review it on "
+        "GitHub and approve it or ask for changes",
+    }
+    f, agent = _rig(tmp_path, monkeypatch, [review])
+    agent.task_queue = TaskQueue(
+        tasks=[
+            Task(id="a", description="Rotate the access token by tonight", priority=2),
+            Task(id="b", description="Write up the hygiene proposal", priority=2),
+            Task(id="c", description=review["item"]),
+        ]
+    )
+    f._write_plan(agent)
+    assert await f._place_what_github_waits_for(agent, leading=False) is True
+    assert "o/r#509" in agent.task_queue.tasks[0].description
+    assert len([t for t in agent.task_queue.tasks if "o/r#509" in t.description]) == 1
+    # Once: at the head already, it is left where it is.
+    assert await f._place_what_github_waits_for(agent, leading=False) is False
+    # Her own failing checks, owed for minutes, wait their turn at the foot as before.
+    checks = {
+        **_AGAIN,
+        "key": "o/r#436:checks",
+        "kind": "checks",
+        "number": 436,
+        "item": "o/r#436 is yours and cannot land while its checks fail on GitHub (AC Lint): "
+        "repair them and push",
+    }
+    monkeypatch.setattr(ledger, "waiting_on", lambda token, **kw: [checks])
+    monkeypatch.setattr(ledger, "hours_since", lambda stamp: 0.2)
+    f._github_seen.clear()
+    assert await f._place_what_github_waits_for(agent, leading=False) is True
+    assert "o/r#436" in agent.task_queue.tasks[-1].description
 
 
 def test_a_member_of_the_team_asked_to_review_is_asked(monkeypatch):
