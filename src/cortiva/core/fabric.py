@@ -14368,6 +14368,14 @@ class Fabric:
             who = next((t for t in team if t not in part), None) or next(iter(team), None)
             if who is None:
                 continue
+            try:
+                from cortiva.core import asks as _as
+
+                row["told"] = _as.for_hands(
+                    _as.of(self.agents_dir, mid), self._mission_setter(m)[0]
+                )
+            except Exception:
+                logger.debug("what was said since failed for a weighing", exc_info=True)
             self._meter_model_call(self.agents[who], "weigh")
             response = await self.consciousness.think(
                 agent_id=who,

@@ -525,11 +525,14 @@ TRIALS_SHOWN = 10
 def trial_ask() -> str:
     """What every session that does a member's work is asked to say."""
     return (
-        "If in this session you put anything made up into a live system (a form filled "
-        "in as an invented person or company, a test order, a trial entry), end your "
-        "report with one line for each: `TRIAL: <the name or reference it will be seen "
-        "under there>`. The team keeps these, so that no colleague takes one of its own "
-        "for something come in from outside."
+        "What has to come from outside the team (a customer, an enquiry, a payment) is "
+        "never made by the team to stand for one, however a task words it: a trial shows "
+        "that the way works, is named a trial where it is entered, and meets no condition "
+        "that asks for the real thing. If in this session you put anything made up into a "
+        "live system (a form filled in as an invented person or company, a test order, a "
+        "trial entry), end your report with one line for each: `TRIAL: <the name or "
+        "reference it will be seen under there>`. The team keeps these, so that no "
+        "colleague takes one of its own for something come in from outside."
     )
 
 

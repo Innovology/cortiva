@@ -1019,6 +1019,12 @@ def weigh_prompt(row: dict[str, Any]) -> str:
     lines.append(
         f"Shown by {shown.get('by')}. What other members said they saw:\n" + "\n".join(said)
     )
+    # What the mission's setter has told the team is so, and what the
+    # team's own hands put in as trials: a proof that rests on one of
+    # those is not so, and the weigher cannot know them otherwise.
+    told = str(row.get("told") or "").strip()
+    if told:
+        lines.append(told)
     lines.append(
         "Weigh it as someone outside the team would, who takes nothing on trust. A reading "
         "is how the system looks at the end; it is not the end. Say what has to have "
@@ -1433,6 +1439,15 @@ def issuer(m: dict[str, Any]) -> str:
     return _issuer(m)
 
 
+OUTSIDE_WORD = (
+    "Where a condition asks for something from outside the team (a customer, an "
+    "enquiry, a payment), only that arriving meets it. What the team enters itself is a "
+    "trial: it shows the way works, it is named a trial where it is entered, and it is "
+    "never counted or reported as the real thing. What brings the real thing is more of "
+    "the right people reaching what the team has made."
+)
+
+
 def context_block(
     missions: list[dict[str, Any]],
     state: dict[str, Any],
@@ -1457,6 +1472,12 @@ def context_block(
         "judge of done. Nothing you write, close, merge or report changes them; only the "
         "world changing does. Say what they say. If you believe a check is wrong, tell the "
         "person who issued the mission; do not report around it.\n",
+        # A proof of "a real lead is stored" was refused because the team
+        # had entered the lead itself with a headless browser. A member
+        # then asked a colleague to enter another "from a real browser, with
+        # realistic data", and the founder was mailed four times about the
+        # new qualified lead (Mini-2, 9 Dec 2026).
+        OUTSIDE_WORD + "\n",
     ]
     for m in missions:
         entry = state.get(str(m["mission_id"])) or {}

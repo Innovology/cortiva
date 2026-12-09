@@ -965,6 +965,21 @@ def test_a_session_is_told_what_was_said_and_says_what_it_put_in_as_a_trial(
     assert "nobody counts one or reports one to Olu as if it had" in shown
     assert "James Whitfield, Whitfield Capital Partners (ben, " in shown
     assert "James Whitfield" in fab._mission_orders_for_hands(ben)
+    assert "is never made by the team to stand for one, however a task words it" in orders
+    # Every member has it with the mission, and so has whoever weighs a proof of a condition.
+    minds = fab._mission_context(ben)
+    assert "only that arriving meets it. What the team enters itself is a trial" in minds
+    row = {
+        "mission": mission,
+        "condition": mission["end_state"][0],
+        "proof": {"shown": {"by": "ben"}, "seen": [{"by": "ana", "saw": "the row is there"}]},
+        "observed": "the page reads 1",
+        "told": asks.for_hands(asks.of(tmp_path, "m-1"), "Olu"),
+    }
+    weighing = ms.weigh_prompt(row)
+    assert "James Whitfield, Whitfield Capital Partners (ben, " in weighing
+    assert weighing.index("James Whitfield") < weighing.index("Weigh it as someone outside")
+    assert "What Olu has said since" not in ms.weigh_prompt({**row, "told": ""})
     # A team with trials and nothing asked for is still shown them.
     asks.own_trial(tmp_path, "m-2", "Test Co", "ana")
     assert "Test Co (ana, " in asks.block(asks.of(tmp_path, "m-2"), "Olu", brief=True)
