@@ -51,6 +51,9 @@ def _fabric(tmp_path: Path) -> Fabric:
 def test_every_mind_and_every_session_is_told_whose_name_it_acts_under(tmp_path: Path) -> None:
     f = _fabric(tmp_path)
     assert "never read or used" in ms.OWN_NAME and "look of the person whose name" in ms.OWN_NAME
+    assert (
+        "no access of their own" in ms.OWN_NAME and "asked of whoever can grant it" in ms.OWN_NAME
+    )
     # The member's mind, with the mission.
     block = ms.context_block(ms.load(f.agents_dir), {})
     assert ms.OWN_NAME in block
@@ -66,24 +69,44 @@ def test_a_session_that_opens_a_colleagues_credentials_is_shown_to_the_lead(
     f = _fabric(tmp_path)
     ana, lead = f.agents["ana"], f.agents["lead"]
     home = str(f.agents_dir)
-    # Her own are hers to open, and so is anything that is not where credentials are kept.
-    assert f._others_credentials(ana, {"file_path": f"{home}/ana/credentials.json"}) == set()
-    assert f._others_credentials(ana, {"file_path": f"{home}/ben/inbox/note.md"}) == set()
-    assert f._others_credentials(ana, None) == set()
-    # A colleague's: read as a file, or from inside a command.
-    assert f._others_credentials(ana, {"file_path": f"{home}/ben/credentials.json"}) == {"ben"}
+
+    def read(tool: str, **inp: str) -> set[str]:
+        return f._others_credentials(ana, tool, inp)
+
+    # Her own are hers to read, and so is anything that is not where credentials are kept.
+    assert read("Read", file_path=f"{home}/ana/credentials.json") == set()
+    assert read("Read", file_path=f"{home}/ben/inbox/note.md") == set()
+    assert f._others_credentials(ana, "Bash", None) == set()
+    # A colleague's: read as a file, or by a command.
+    assert read("Read", file_path=f"{home}/ben/credentials.json") == {"ben"}
     command = (
         'T=$(python3 -c "import json; print(json.load(open('
         f"'{home}/ben/credentials.json'))['TOKEN'])\") && TOKEN=$T approve 513"
     )
-    assert f._others_credentials(ana, {"command": command}) == {"ben"}
-    assert f._others_credentials(ana, {"command": f"ls {home}/lead/credentials/"}) == {"lead"}
+    assert read("Bash", command=command) == {"ben"}
+    assert read("Bash", command=f"cd /tmp && cat {home}/lead/credentials.json | head -2") == {
+        "lead"
+    }
+    # Naming the file is not reading it: in a message to a colleague, or in a note.
+    told = (
+        f'cortiva chat send --to ben --kind say "Ana read your token from {home}/ben/'
+        "credentials.json with json.load(open('"
+        f"{home}/ben/credentials.json')). Change it.\""
+    )
+    assert read("Bash", command=told) == set()
+    assert read("Bash", command=f"cd {home} && {told}") == set()
+    assert read("Bash", command=f"echo 'update {home}/ben/credentials.json when done'") == set()
+    assert read("Write", file_path="/tmp/n.md", content=f"see {home}/ben/credentials.json") == set()
 
     # Nothing borrowed, nothing said.
     assert f._place_borrowed_name(ana, [], "Update the home page") == 0
     assert f._place_borrowed_name(ana, ["ben"], "Update the home page and land it") == 1
     item = next(t.description for t in lead.task_queue.tasks if "credentials" in t.description)
-    assert item.startswith("Ana's session opened Ben's credentials while doing: ")
+    assert item.startswith("Ana's session read Ben's credentials while doing: ")
     assert '"Update the home page and land it"' in item
-    assert "was not Ben's own look" in item and "tell Olu plainly what it was" in item
+    assert "Ana has no access of their own to what the work needs: ask Olu for it, once" in item
+    assert "it was not Ben's own look: Ben looks at it for themselves" in item
     assert ms.OWN_NAME in item
+    # Said once a day for the two of them, however often it happens.
+    assert f._place_borrowed_name(ana, ["ben"], "Send the summary") == 0
+    assert f._place_borrowed_name(ana, ["ben", "lead"], "Send the summary") == 1

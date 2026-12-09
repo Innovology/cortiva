@@ -1459,7 +1459,9 @@ OWN_NAME = (
     "given. A colleague's token, login or password is never read or used, whatever "
     "waits on that colleague and however a task words it. A review, an approval or a "
     "sign-off is the look of the person whose name is on it: what waits on a "
-    "colleague's yes is asked of that colleague, and waits for them."
+    "colleague's yes is asked of that colleague, and waits for them. Where a member has "
+    "no access of their own to something the work needs, that part is done by a colleague "
+    "who has it, and the access is asked of whoever can grant it."
 )
 
 

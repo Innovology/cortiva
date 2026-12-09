@@ -4499,10 +4499,12 @@ class Fabric:
                     if ev.checkpoint is Checkpoint.TOOL or ev.checkpoint is Checkpoint.DESTRUCTIVE:
                         tools += 1
                         trail.append(_wa.step_line(ev.tool_name, ev.tool_input))
-                        for other in self._others_credentials(agent, ev.tool_input) - borrowed:
+                        for other in (
+                            self._others_credentials(agent, ev.tool_name, ev.tool_input) - borrowed
+                        ):
                             borrowed.add(other)
                             logger.warning(
-                                "Own name: %s's session opened %s's credentials during: %s",
+                                "Own name: %s's session read %s's credentials during: %s",
                                 agent.id,
                                 other,
                                 task.description[:120],
@@ -12330,21 +12332,37 @@ class Fabric:
             logger.debug("what was said since failed for %s", agent.id, exc_info=True)
         return "\n\n".join(parts)
 
-    def _others_credentials(self, agent: Agent, tool_input: Any) -> set[str]:
+    # What comes before a file's path in a command that reads it.
+    _READS_RE = (
+        r"(?:\b(?:cat|less|more|head|tail|jq|grep|rg|awk|sed|cp|source)\b|open\(|load\(|<)"
+        r"[^|;&\n]{0,160}?"
+    )
+
+    def _others_credentials(self, agent: Agent, tool_name: str, tool_input: Any) -> set[str]:
         """The colleagues whose credentials a step of this agent's session
-        opens: any step that names another agent's credentials where the
-        system keeps them."""
-        try:
-            text = json.dumps(tool_input, default=str) if tool_input else ""
-        except (TypeError, ValueError):
-            text = str(tool_input or "")
+        reads, where the system keeps them: a file read, or a command that
+        reads the file. A message that names the file is not a read: told
+        that one member had read another's, three members wrote to each
+        other about it, and each message was taken for a fourth, fifth and
+        sixth reading (Mini-2, 9 Dec 2026)."""
+        data = tool_input if isinstance(tool_input, dict) else {}
+        tool = str(tool_name or "")
+        if tool == "Read":
+            text, reads = str(data.get("file_path") or ""), ""
+        elif tool == "Bash":
+            text, reads = str(data.get("command") or ""), self._READS_RE
+            said = re.sub(r"^\s*(?:cd\s+\S+\s*(?:&&|;)\s*)?", "", text)
+            if re.match(r"cortiva\s+(?:chat|mail|say)\b", said):
+                return set()
+        else:
+            return set()
         if "credentials" not in text:
             return set()
         found: set[str] = set()
         for aid in self.agents:
-            if aid == agent.id:
-                continue
-            if re.search(rf"agents/{re.escape(aid)}/credentials\b", text):
+            if aid != agent.id and re.search(
+                rf"{reads}agents/{re.escape(aid)}/credentials(?:\.json)?\b", text
+            ):
                 found.add(aid)
         return found
 
@@ -12352,6 +12370,11 @@ class Fabric:
         """A session that opened a colleague's credentials is put in front
         of whoever leads the member's mission, with what it was doing.
         Returns how many leads were shown it."""
+        # Once a day for each member and colleague: the fifth time is the
+        # same fact as the first, and the lead has it already.
+        said: dict[tuple[str, str], str] = self.__dict__.setdefault("_borrowed_said", {})
+        today = datetime.now().strftime("%Y-%m-%d")
+        others = [o for o in others if said.get((agent.id, o)) != today]
         if not others:
             return 0
         from cortiva.core import missions as _ms
@@ -12369,10 +12392,12 @@ class Fabric:
                 continue
             issuer = self._mission_setter(m)[0]
             item = (
-                f"{who}'s session opened {whose}'s credentials while doing: \"{task[:160]}\". "
-                f"Whatever was approved, signed or sent under {whose}'s name in it was not "
-                f"{whose}'s own look. Find what went through, have {whose} look at it for "
-                f"themselves, and tell {issuer} plainly what it was. {_ms.OWN_NAME}"
+                f"{who}'s session read {whose}'s credentials while doing: \"{task[:160]}\". "
+                f"If it only looked at something, {who} has no access of their own to what "
+                f"the work needs: ask {issuer} for it, once, and until then that part is "
+                f"{whose}'s to do. If anything was approved, signed, pushed or sent under "
+                f"{whose}'s name, it was not {whose}'s own look: {whose} looks at it for "
+                f"themselves, and {issuer} is told what it was. {_ms.OWN_NAME}"
             )
             placed = self._plan_with_arrivals(lead, "NOW: " + item, limit=1, why="Own name")
             if placed is None:
@@ -12380,6 +12405,8 @@ class Fabric:
             lead.update_plan(placed)
             self._write_plan(lead)
             self._last_plan_ts[lead.id] = time.time()
+            for o in others:
+                said[(agent.id, o)] = today
             shown += 1
             break
         return shown
