@@ -155,6 +155,11 @@ def own_words(text: str) -> str:
     return "\n".join(kept).strip()
 
 
+def _about(subject: Any) -> str:
+    """What a message answers: its subject without the marks of a reply."""
+    return _norm(re.sub(r"^\s*((re|fwd?)\s*:\s*)+", "", str(subject or ""), flags=re.I))
+
+
 def _address(text: str) -> str:
     m = re.search(r"[\w.+-]+@[\w.-]+", str(text or ""))
     return m.group(0).lower() if m else str(text or "").strip().lower()
@@ -389,7 +394,13 @@ async def read_says(
     what = parse_says(answer)
     if not what:
         return [] if "NOTHING" in str(answer or "").upper() else None
-    rows = said_so(record)[-20:]
+    # Kept in few words, a thing told names what it is about only by the
+    # subject it answers: "this is a test lead" under one lead's name and
+    # "this is another fake lead" under another's were taken for one thing
+    # said twice (Mini-2, 9 Dec 2026). Only what was said under the same
+    # subject can be the same thing said again.
+    about = _about(message.get("subject"))
+    rows = [a for a in said_so(record) if _about(a.get("subject")) == about][-20:]
     same = parse_same(await ask(same_said_prompt(issuer, what, rows)), rows) if rows else 0
     return [(SAYS, what, same)]
 
@@ -428,10 +439,17 @@ def record_read(
     at = str(message.get("at") or "") or _now(now).isoformat()
     words = " ".join(str(message.get("words") or "").split())[:420]
     moved: list[dict[str, Any]] = []
+    about = _about(message.get("subject"))
     for kind, what, same in items:
         known = next((a for a in asks if same and int(a.get("n") or 0) == int(same)), None)
         if known is None:
             known = next((a for a in asks if _norm(str(a.get("what"))) == _norm(what)), None)
+        if (
+            known is not None
+            and SAYS in (kind, known.get("kind"))
+            and (known.get("kind") != kind or _about(known.get("subject")) != about)
+        ):
+            known = None
         if known is not None:
             times: list[dict[str, str]] = known.setdefault("again", [])
             if at != known.get("at") and all(t.get("at") != at for t in times):
@@ -508,6 +526,48 @@ def stops(record: dict[str, Any]) -> list[dict[str, Any]]:
         for a in record.get("asks") or []
         if isinstance(a, dict) and a.get("kind") == STOP and a.get("state") in (OPEN, STOPPED)
     ]
+
+
+def unfold_said(agents_dir: Path, mission_id: str, mail: list[dict[str, Any]]) -> int:
+    """Put right what was kept as one thing told twice when it was told of
+    two things: a later message folded into something said under another
+    subject becomes a thing told in its own right, in the setter's own
+    words. Returns how many were."""
+    records = load(agents_dir)
+    record = records.get(str(mission_id)) or {}
+    asks: list[dict[str, Any]] = [a for a in record.get("asks") or [] if isinstance(a, dict)]
+    by_at = {str(m.get("at") or ""): m for m in mail}
+    made: list[dict[str, Any]] = []
+    for a in asks:
+        if a.get("kind") != SAYS:
+            continue
+        kept: list[Any] = []
+        for t in a.get("again") or []:
+            m = by_at.get(str(t.get("at") if isinstance(t, dict) else t))
+            if m is None or _about(m.get("subject")) == _about(a.get("subject")):
+                kept.append(t)
+                continue
+            words = " ".join(str(m.get("words") or "").split())
+            made.append(
+                {
+                    "kind": SAYS,
+                    "what": words[:240],
+                    "said": words[:420],
+                    "at": str(m.get("at") or ""),
+                    "to": list(m.get("to") or []),
+                    "subject": str(m.get("subject") or "")[:140],
+                    "again": [],
+                    "state": STANDS,
+                }
+            )
+        a["again"] = kept
+    if not made:
+        return 0
+    top = max((int(a.get("n") or 0) for a in asks), default=0)
+    for i, new in enumerate(sorted(made, key=lambda x: str(x["at"])), 1):
+        record["asks"].append({"n": top + i, **new})
+    save(agents_dir, records)
+    return len(made)
 
 
 def said_so(record: dict[str, Any]) -> list[dict[str, Any]]:

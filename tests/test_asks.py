@@ -883,6 +883,49 @@ def test_what_the_setter_tells_the_team_is_so_is_kept_and_stands(tmp_path: Path)
     assert len(asks.said_so(record)) == 1 and len(record["asks"][0]["again"]) == 1
     assert "SAYS (8 Dec, and again 9 Dec" in asks.block(record, "Olu")
 
+    # Told under another subject, it is another thing: "a test" of one customer is not
+    # "a test" of the next, however alike the two are worded.
+    other = {
+        "key": "k5",
+        "at": "2026-12-09T11:25:00+00:00",
+        "to": ["ana"],
+        "subject": "Re: New customer — Whitfield & Co",
+        "words": "This is another test entry!!",
+    }
+
+    async def same(prompt: str) -> str:
+        return (
+            "SAME 1" if "Is that one of the things in the list" in prompt else "SAYS: it is a test"
+        )
+
+    assert asyncio.run(asks.read_says(same, "Olu", other, record, "t")) == [
+        (asks.SAYS, "it is a test", 0)
+    ]
+    assert asyncio.run(asks.read_says(same, "Olu", again, record, "t")) == [
+        (asks.SAYS, "it is a test", 1)
+    ]
+    asks.record_read(tmp_path, "m-1", other, [(asks.SAYS, "it is a test", 1)], mark="read_says")
+    record = asks.of(tmp_path, "m-1")
+    assert [(a["n"], a["subject"][4:16]) for a in asks.said_so(record)] == [
+        (1, "New customer"),
+        (2, "New customer"),
+    ]
+    assert len(record["asks"][0]["again"]) == 1 and "Whitfield" in record["asks"][1]["subject"]
+    # A record that folded one into the other before is put right from the mail itself.
+    folded = json.loads(json.dumps(record))
+    folded["asks"] = folded["asks"][:1]
+    folded["asks"][0]["again"].append({"at": other["at"], "said": other["words"]})
+    asks.save(tmp_path, {"m-9": folded})
+    assert asks.unfold_said(tmp_path, "m-9", [message, again, other]) == 1
+    put_right = asks.of(tmp_path, "m-9")
+    assert len(put_right["asks"][0]["again"]) == 1
+    assert (put_right["asks"][1]["n"], put_right["asks"][1]["what"]) == (
+        2,
+        "This is another test entry!!",
+    )
+    assert put_right["asks"][1]["state"] == asks.STANDS
+    assert asks.unfold_said(tmp_path, "m-9", [message, again, other]) == 0
+
     # The latest is read first, and only what is recent is read again for it.
     mail = [
         {"key": "old", "at": "2026-11-01T08:00:00+00:00"},

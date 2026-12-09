@@ -10330,6 +10330,12 @@ class Fabric:
         mail = _as.messages(
             self.agents_dir, team, addresses, since=str(mission.get("issued_at") or "")
         )
+        for _ in range(_as.unfold_said(self.agents_dir, mid, mail)):
+            logger.info(
+                "Asked: something %s told the team under another subject was kept as a "
+                "thing said twice; it is kept in its own right now",
+                issuer,
+            )
         waiting = _as.says_unread(_as.of(self.agents_dir, mid), mail)
         if not waiting:
             return 0
