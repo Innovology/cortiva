@@ -5347,7 +5347,13 @@ class Fabric:
         for. On 7 December a member's station took "Waits on your yes:
         approve and merge" four times in two hours, answered each with a
         list of the open pull requests, and the task was closed each time
-        with nothing approved."""
+        with nothing approved.
+
+        Nor is a step GitHub shows as owed: whether it has been taken is
+        read from GitHub, and a station's answer is not that. And a run
+        that worked is not yet the task done: what it answered is weighed
+        against the task by whoever's task it is, once for each kind of
+        task, before the task is closed (see ``factory.did_it_prompt``)."""
         from cortiva.core import asks as _as
         from cortiva.core import routes as _rt
         from cortiva.core import stages as _st
@@ -5409,6 +5415,14 @@ class Fabric:
                         "It takes none of them now. Give it a phrase for the one thing it does.",
                     )
                 return False
+        if await self._github_owes(agent, task):
+            logger.info(
+                "Station %s is not given a step GitHub shows as owed; %s has it: %s",
+                station.name,
+                agent.id,
+                task.description[:80],
+            )
+            return False
         if not author and _factory.already_failed_on(
             station, agent.directory, task.id, task.description
         ):
@@ -5431,6 +5445,26 @@ class Fabric:
             author=author,
         )
         run.author = author
+        missed = ""
+        if (
+            run.ok
+            and not _factory.names_station(station, task.description)
+            and not _factory.proven_on(station, agent.directory, task.description)
+        ):
+            try:
+                missed = await self._station_missed(agent, station, task, run)
+            except asyncio.CancelledError:
+                # Cut short before it was weighed: kept as not shown to have
+                # done the task, so the task is hers and not the station's again.
+                run.ok = False
+                run.error = f"{_factory.MISSED}: the cycle ended before its answer was weighed"
+                _factory.record_run(agent.directory, run)
+                raise
+            if missed:
+                run.ok = False
+                run.error = f"{_factory.MISSED}: {missed}"[:300]
+            else:
+                run.weighed = True
         _factory.record_run(agent.directory, run)
         if author:
             # The builder's ledger too: her floor report shows whose work her
@@ -5496,13 +5530,47 @@ class Fabric:
             author=author or agent.id,
             trace_id=task.id,
         )
-        if author:
-            # Not hers to fix: the task goes back to her own hands, the
-            # failure stays on the builder's floor.
+        if author or missed:
+            # Not hers to fix, or nothing broken: the task goes back to her
+            # own hands, and the failure stays on the builder's floor.
             return False
         task.status = "exception"
         task.error = f"{label} {run.error}"
         return True
+
+    async def _github_owes(self, agent: Agent, task: Task) -> bool:
+        """True when the task is a step GitHub shows this agent owes, as the
+        system placed it."""
+        try:
+            owed = await self._github_waiting(agent) or []
+        except Exception:
+            logger.debug("could not read what GitHub waits for", exc_info=True)
+            return False
+        key = _task_key(task.description)
+        return any(_task_key(str(w.get("item") or "")) == key for w in owed)
+
+    async def _station_missed(
+        self, agent: Agent, station: _factory.Station, task: Task, run: _factory.StationRun
+    ) -> str:
+        """What a task asks for that a station's run did not do, as whoever's
+        task it is says; '' when the run did the task. No answer is not a
+        yes: a task closed with nothing done costs more than one done twice."""
+        from cortiva.core import stages as _st
+
+        try:
+            said = _factory.parse_did_it(
+                await self._ponder_as(
+                    agent,
+                    _factory.did_it_prompt(task.description, station, run.summary),
+                    _st.SYSTEM,
+                )
+            )
+        except Exception:
+            logger.debug("could not weigh what station %s answered", station.name, exc_info=True)
+            said = None
+        if said is None:
+            return "nobody could say that it had"
+        return "" if said[0] else (said[1] or "what the task asks for")
 
     def _team_dirs(self, agent: Agent) -> list[tuple[str, Path]]:
         """Every colleague on this fabric, as (id, directory)."""

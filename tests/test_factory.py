@@ -125,10 +125,20 @@ def test_scaffold_writes_manifest_brief_and_a_stub_that_is_not_ready(tmp_path: P
 
 
 class _Model:
-    def __init__(self) -> None:
+    """``calls`` is how often the work itself was put to the model; ``weighs``
+    is how often it was asked whether a station's answer did the task."""
+
+    def __init__(self, says: str = "DONE") -> None:
         self.calls = 0
+        self.weighs = 0
+        self.says = says
+        self.weighed: list[str] = []
 
     async def think(self, agent_id, context, prompt, **kwargs):
+        if "Is the task done by this run" in prompt:
+            self.weighs += 1
+            self.weighed.append(prompt)
+            return ConsciousResponse(content=self.says, tokens_in=1, tokens_out=1, model="m")
         self.calls += 1
         return ConsciousResponse(content="thought", tokens_in=1, tokens_out=1, model="m")
 
@@ -858,3 +868,118 @@ def test_the_teams_own_station_runs_are_counted(tmp_path: Path) -> None:
     fa.record_run(a, fa.StationRun("form", "t", "d", False, at=now - 50))
     fa.record_run(a, fa.StationRun("old", "t", "d", True, at=now - 9 * 86400))
     assert fa.own_acts([a, b], since=now - 7 * 86400) == [("form", 2, "")]
+
+
+REPORT_BODY = (
+    "import json, sys\n"
+    "json.load(sys.stdin)\n"
+    'print(json.dumps({"ok": True, "summary": "o/r: 23 PR(s), ELIGIBLE=6, HUMAN=4 (dry run)"}))\n'
+)
+
+
+def test_what_a_station_answered_is_read_as_done_or_not() -> None:
+    assert fx.parse_did_it("DONE") == (True, "")
+    assert fx.parse_did_it("**NOT DONE**: PR #509 was not reviewed or approved.") == (
+        False,
+        "PR #509 was not reviewed or approved.",
+    )
+    assert fx.parse_did_it("- not done — only a dry run") == (False, "only a dry run")
+    assert fx.parse_did_it("I think it probably is") is None and fx.parse_did_it("") is None
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_did_not_do_the_task_gives_it_back_to_her(tmp_path: Path) -> None:
+    """Mini-2, 7 to 9 Dec 2026: "Review and approve PR #509" was closed by a
+    list of the open pull requests marked "(dry run)", and some 295 tasks of
+    five people were closed the same way in under three days."""
+    model = _Model(says="NOT DONE: PR #509 was not reviewed or approved.")
+    fabric = Fabric(agents_dir=tmp_path / "agents", memory=InMemoryAdapter(), consciousness=model)
+    agent = _executing(fabric, "yuki", "Review and approve PR #509 (bold homepage hero image)")
+    _station(agent.directory, "sweep", REPORT_BODY, matches=["approve pr"])
+    task = agent.task_queue.tasks[0]
+    assert await fabric._run_through_station(agent, task) is False
+    # She was asked about that task and that answer, in the builder's own words for it.
+    assert model.weighs == 1 and "sweep purpose" in model.weighed[0]
+    assert "Review and approve PR #509" in model.weighed[0] and "(dry run)" in model.weighed[0]
+    # The task is still hers to do, and the run is kept as one that missed.
+    assert task.status == "pending" and task.outcome == ""
+    run = fx.runs(agent.directory)[0]
+    assert not run.ok and not run.weighed
+    assert run.error == "ran, and did not do the task: PR #509 was not reviewed or approved."
+    assert "last failure: ran, and did not do the task: PR #509" in fabric._factory_context(agent)
+    # The station does not take that task again as it stands.
+    assert await fabric._run_through_station(agent, task) is False
+    assert len(fx.runs(agent.directory)) == 1 and model.weighs == 1
+
+
+@pytest.mark.asyncio
+async def test_no_answer_is_not_a_yes(tmp_path: Path) -> None:
+    model = _Model(says="thought")
+    fabric = Fabric(agents_dir=tmp_path / "agents", memory=InMemoryAdapter(), consciousness=model)
+    agent = _executing(fabric, "yuki", "Send the weekly digest")
+    _station(agent.directory, "digest", OK_BODY, matches=["weekly digest"])
+    task = agent.task_queue.tasks[0]
+    assert await fabric._run_through_station(agent, task) is False
+    assert task.status == "pending"
+    assert fx.runs(agent.directory)[0].error.endswith("nobody could say that it had")
+
+
+@pytest.mark.asyncio
+async def test_a_step_that_recurs_is_weighed_once(tmp_path: Path) -> None:
+    model = _Model()
+    fabric = Fabric(agents_dir=tmp_path / "agents", memory=InMemoryAdapter(), consciousness=model)
+    agent = _executing(fabric, "amara", "Send the weekly digest for week 48")
+    d = _station(agent.directory, "digest", OK_BODY, matches=["weekly digest"])
+    first = agent.task_queue.tasks[0]
+    assert await fabric._run_through_station(agent, first) is True
+    assert first.status == "done" and model.weighs == 1
+    assert fx.runs(agent.directory)[0].weighed
+    # The same step the week after: the station is proven on it, and nobody is asked.
+    again = Task(id="t2", description="Send the weekly digest for week 49")
+    assert await fabric._run_through_station(agent, again) is True
+    assert again.status == "done" and model.weighs == 1 and model.calls == 0
+    # A different task the same station takes is weighed for itself.
+    other = Task(id="t3", description="Tell Ben why the weekly digest was late")
+    assert await fabric._run_through_station(agent, other) is True
+    assert model.weighs == 2
+    # Changed, it is a different station, and is weighed again on the step it had proven.
+    later = time.time() + 5
+    os.utime(d / "run.py", (later, later))
+    assert not fx.proven_on(fx.stations(agent.directory)[0], agent.directory, again.description)
+
+
+@pytest.mark.asyncio
+async def test_a_task_that_names_the_station_is_what_it_answers(tmp_path: Path) -> None:
+    model = _Model(says="NOT DONE: nothing")
+    fabric = Fabric(agents_dir=tmp_path / "agents", memory=InMemoryAdapter(), consciousness=model)
+    agent = _executing(fabric, "yuki", "Run pr-sweep and read what it lists")
+    _station(agent.directory, "pr-sweep", REPORT_BODY, matches=["nothing in particular"])
+    task = agent.task_queue.tasks[0]
+    assert await fabric._run_through_station(agent, task) is True
+    assert task.status == "done" and model.weighs == 0
+
+
+@pytest.mark.asyncio
+async def test_a_step_github_shows_as_owed_is_not_a_stations(tmp_path: Path) -> None:
+    """Mini-2, 9 Dec 2026: the one member whose approval every merge needs had
+    "o/r#434 waits for your review" closed, twice in half an hour, by a
+    colleague's station that counts leads."""
+    model = _Model()
+    fabric = Fabric(agents_dir=tmp_path / "agents", memory=InMemoryAdapter(), consciousness=model)
+    item = (
+        "o/r#434 (samantha's: add qualified-leads endpoint and wire lead capture ops) waits "
+        "for your review: review it on GitHub and approve it or ask for changes"
+    )
+    agent = _executing(fabric, "yuki", item)
+    _station(agent.directory, "lead-capture-ops", OK_BODY, matches=["lead capture ops"])
+
+    async def waiting(_agent):
+        return [{"key": "o/r#434:review", "item": item}]
+
+    fabric._github_waiting = waiting
+    task = agent.task_queue.tasks[0]
+    assert await fabric._run_through_station(agent, task) is False
+    assert fx.runs(agent.directory) == [] and model.weighs == 0 and task.status == "pending"
+    # Something else that mentions the same words is the station's to try.
+    other = Task(id="t2", description="Check lead capture ops for today")
+    assert await fabric._run_through_station(agent, other) is True

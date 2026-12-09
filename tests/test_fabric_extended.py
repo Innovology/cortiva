@@ -1898,6 +1898,11 @@ class TestDoneLedger:
         from cortiva.core.agent import Task, TaskQueue
 
         agent.task_queue = TaskQueue(tasks=[Task(id="t1", description="Run the daily sweep")])
+
+        async def did_the_task(*_a, **_k) -> str:
+            return ""
+
+        fabric._station_missed = did_the_task
         await fabric.cycle("led-1")
         rows = [json.loads(ln) for ln in (agent.directory / "done.jsonl").read_text().splitlines()]
         assert (

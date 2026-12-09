@@ -316,6 +316,7 @@ class StationRun:
     at: float = field(default_factory=time.time)
     author: str = ""  # in the caller's ledger: whose station did this work
     used_by: str = ""  # in the builder's ledger: whose work her station did
+    weighed: bool = False  # its answer was weighed against the task and did it
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -375,6 +376,91 @@ def match(candidates: list[Station], description: str) -> Station | None:
     for st in candidates:
         if st.matches_task(description):
             return st
+    return None
+
+
+# --------------------------------------------------------------------------
+# Whether a run did the task
+# --------------------------------------------------------------------------
+
+
+def names_station(station: Station, description: str) -> bool:
+    """The task asks for this station by name ("Run lead-capture-ops"): what
+    the station answers is then what was asked for."""
+    name = str(station.name or "").strip().lower()
+    return "-" in name and name in (description or "").lower()
+
+
+def did_it_prompt(description: str, station: Station, summary: str) -> str:
+    """Asked of whoever's task a station took, before the task is closed: is
+    the task done by what the station answered?
+
+    A station that runs and exits clean had been taken as the task done. In
+    under three days five people had some 295 tasks closed that way. "Merge
+    PR #479", "Review and merge PR #472" and "Fix the lint failure on #470
+    and push" were each closed by a list of the open pull requests marked
+    "(dry run)" or by "Already in world: tracked in commitments"; the one
+    member whose approval every merge needs had her reviews closed by a
+    count of leads (Mini-2, 7 to 9 Dec 2026).
+
+    Put to the team's model on twelve of those answers, two runs each, it
+    said "not done" every time and named what was missing. On answers that
+    had done the task it said "done" to one that said what it changed, and
+    "not done" to "Directive filed to CTO: task-21": it errs toward the
+    task being done again by hand, and a station's answer has to say what
+    it did."""
+    purpose = " ".join(str(station.purpose or "").split())[:240]
+    return (
+        f'A task on your list was taken by a piece of automation, "{station.name}"'
+        + (f", built for this: {purpose}" if purpose else "")
+        + ".\n\n"
+        f"The task:\n{(description or '').strip()[:700]}\n\n"
+        f"What the automation answered:\n{(summary or 'ok').strip()[:500]}\n\n"
+        "Is the task done by this run: has the very thing the task asks for now been done "
+        "to the very thing it names? A report, a count, a list, a check or a dry run about "
+        "the same subject is not the task done, unless that is all the task asks for. "
+        "Something else being in order is not this being done.\n"
+        "Answer with one line and nothing else:\n"
+        "DONE\n"
+        "or\n"
+        "NOT DONE: <what the task asks for that this run did not do, in under twenty words>"
+    )
+
+
+# How a run that worked and did not do the task it took is kept.
+MISSED = "ran, and did not do the task"
+
+
+def _kind(description: str) -> str:
+    """A task's wording with its numbers taken out: the same step on another
+    day, or on the next item, is the same kind of task."""
+    return re.sub(r"\d+", "#", " ".join((description or "").lower().split()))[:_KEPT]
+
+
+def proven_on(station: Station, agent_dir: Path, description: str) -> bool:
+    """This station, as it stands, has done a task of this wording before and
+    its answer was weighed then: a step that recurs is weighed once, and runs
+    without a model ask from then on."""
+    kind, touched = _kind(description[:_KEPT]), _touched(station)
+    return any(
+        r.station == station.name
+        and r.ok
+        and r.weighed
+        and r.at >= touched
+        and _kind(r.description) == kind
+        for r in runs(agent_dir)
+    )
+
+
+def parse_did_it(answer: str) -> tuple[bool, str] | None:
+    """(done, what was not done) from the answer, or None when it says neither."""
+    for raw in str(answer or "").splitlines():
+        line = raw.strip().lstrip("-*• ").strip("*` ")
+        up = line.upper()
+        if up.startswith("NOT DONE"):
+            return False, line[8:].lstrip(" :—–-*`").strip("<>*` ")[:200]
+        if up.startswith("DONE"):
+            return True, ""
     return None
 
 
