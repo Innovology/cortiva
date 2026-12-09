@@ -410,6 +410,20 @@ async def test_the_review_that_has_waited_longest_is_taken_next_wherever_it_stan
     agent.task_queue.tasks[1].status = "done"
     assert f._longest_owed_review(agent) is None
     assert agent.next_task().description == "Dismiss the old review on 480"
+    # Her own change, approved and green, is finished work too: landing it comes first.
+    land = {
+        **_AGAIN,
+        "key": "o/r#520:merge",
+        "kind": "merge",
+        "number": 520,
+        "since": "2026-12-09T20:56:00Z",
+        "item": "o/r#520 is yours, approved and green: merge it on GitHub",
+    }
+    monkeypatch.setattr(ledger, "waiting_on", lambda token, **kw: [land])
+    f._github_seen.clear()
+    assert await f._place_what_github_waits_for(agent, leading=False) is True
+    assert "o/r#520" in agent.task_queue.tasks[0].description
+    assert "o/r#520" in f._longest_owed_review(agent).description
 
 
 def test_a_member_of_the_team_asked_to_review_is_asked(monkeypatch):

@@ -8744,11 +8744,18 @@ class Fabric:
     # A step owed this long goes to the head of the checklist.
     _GITHUB_HEAD_AFTER_S = 3 * 3600.0
 
+    # The steps that land work already finished: a look a colleague's work
+    # waits on, and the landing of one's own once it is approved and green.
+    # Approved by both who had to approve it, the home page the setter had
+    # asked for stood ready to land behind fifteen other things on its
+    # author's list (Mini-2, 9 Dec 2026).
+    _GITHUB_FINISHING = ("review", "review_again", "merge")
+
     def _longest_owed_review(self, agent: Agent) -> Task | None:
         """The review GitHub shows this agent owes that has waited longest,
-        when it is on their list and not yet taken up. It is their next
-        thing, wherever it stands on the list: a colleague's finished work
-        waits on it.
+        or the landing of their own approved change, when it is on their
+        list and not yet taken up. It is their next thing, wherever it
+        stands on the list: finished work waits on it.
 
         Moved to the head of the list, a review was passed again by each
         urgent thing that arrived after it. The home page the setter had
@@ -8762,7 +8769,7 @@ class Fabric:
         owed = {
             _task_key(str(w.get("item") or "")): str(w.get("since") or "")
             for w in seen[1]
-            if w.get("kind") in ("review", "review_again")
+            if w.get("kind") in self._GITHUB_FINISHING
         }
         mine = [
             t
@@ -8808,7 +8815,7 @@ class Fabric:
             # page and the week's article the setter had asked for (Mini-2,
             # 9 Dec 2026).
             first = (
-                w.get("kind") in ("review", "review_again")
+                w.get("kind") in self._GITHUB_FINISHING
                 or hours * 3600.0 >= self._GITHUB_HEAD_AFTER_S
             )
             listed = [t for t in same if t.status in ("pending", "in_progress", "acknowledged")]
