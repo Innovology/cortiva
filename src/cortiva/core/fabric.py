@@ -10205,6 +10205,10 @@ class Fabric:
                         await self._steer_stages(lead, m)
                         record = _st.of(self.agents_dir, mid) or record
                     self._place_checks(m, record)
+                    try:
+                        await self._hand_on_what_stands_still(lead, m)
+                    except Exception:
+                        logger.exception("could not hand on what stands still on %s", mid)
                     self._keep_asks_moving(m, _st.of(self.agents_dir, mid) or record)
                 except Exception:
                     logger.exception("stages failed for mission %s", mid)
@@ -10451,8 +10455,6 @@ class Fabric:
             return 0
         issuer = self._mission_setter(mission)[0]
         team = self._mission_team(mission)
-        leader = self._mission_lead(mission)
-        lead_id = leader.id if leader is not None else ""
         marks = (_st.CHECK_MARK, _st.FIX_MARK, _as.GO_ON_MARK)
         given = 0
         for n, k, check in _st.standing_still(record, _as.GO_ON_EVERY_H):
@@ -10466,34 +10468,6 @@ class Fabric:
                 and any((t.description or "").startswith(f"{mark} {n}.{k}:") for mark in marks)
                 for t in queue
             ):
-                continue
-            # Gone on with several times by this member and still not
-            # there: it goes to a colleague who has not had it.
-            goes = self._goes_on(member, n, k, check)
-            other = self._other_hands(team, check, lead=lead_id) if goes >= _as.GO_ON_PASS else None
-            if other is not None:
-                name = next((nm for aid, nm, _ in team if aid == member.id and nm), member.id)
-                found = str(check.get("found") or "")
-                if _st.pass_on(self.agents_dir, mid, n, k, other.id) is None:
-                    continue
-                if self._give_work(
-                    other,
-                    _as.go_on_text(ask, issuer, "", "", n, k, mid, passed=(name, goes, found)),
-                    behind=(_st.CHECK_MARK,),
-                ):
-                    _st.went_on(self.agents_dir, mid, n, k)
-                    given += 1
-                logger.info(
-                    "Asked: what %s asked for (%s) stood still at %s.%s through %d goes by "
-                    "%s; it is %s's now",
-                    issuer,
-                    str(ask.get("what"))[:120],
-                    n,
-                    k,
-                    goes,
-                    member.id,
-                    other.id,
-                )
                 continue
             # The last thing waited on from outside the team, if anything is.
             outside = [
@@ -10520,6 +10494,89 @@ class Fabric:
                     member.id,
                 )
         return given
+
+    async def _hand_on_what_stands_still(self, lead: Agent, mission: dict[str, Any]) -> int:
+        """Something asked for that one member has gone on with several
+        times and that is where it was goes to a colleague who has not had
+        it, with what was found. Whether it is where it was is the lead's to
+        say, from what each go found: asked once for each new finding.
+        Returns how many changed hands."""
+        from cortiva.core import asks as _as
+        from cortiva.core import stages as _st
+
+        mid = str(mission["mission_id"])
+        ledger = _as.of(self.agents_dir, mid)
+        record = _st.of(self.agents_dir, mid)
+        if not ledger.get("asks") or record is None:
+            return 0
+        issuer = self._mission_setter(mission)[0]
+        team = self._mission_team(mission)
+        title = str(mission.get("title") or "")
+        moved = 0
+        for n, k, check in _st.standing_still(record, 0.0):
+            member = self.agents.get(str(check.get("who") or ""))
+            ask = _as.ask_of(ledger, int(check["ask"]))
+            if member is None or ask is None or ask.get("state") != _as.OPEN or ask.get("claim"):
+                continue
+            goes = self._goes_on(member, n, k, check)
+            if goes < _as.GO_ON_PASS:
+                continue
+            # The latest word on it is a colleague's weighing of what the
+            # member put there: something was made, and the member's
+            # answer to the weighing comes first.
+            if str(check.get("by") or member.id) != member.id:
+                continue
+            other = self._other_hands(team, check, lead=lead.id)
+            if other is None or _st.still_asked(self.agents_dir, mid, n, k, mark=True):
+                continue
+            name = next((nm for aid, nm, _ in team if aid == member.id and nm), member.id)
+            found = str(check.get("found") or "")
+            prompt = _as.still_prompt(
+                issuer, ask, name, goes, found, list(check.get("gone") or []), title
+            )
+            # Put twice, and it changes hands only when it is said to be
+            # where it was both times: tried on a team's real asks, the
+            # one that truly stood still was named so each time, and one
+            # that had not was named so once in two (Mini-2, 9 Dec 2026).
+            still = _as.parse_still(await self._ponder_as(lead, prompt, _st.SYSTEM))
+            if still:
+                still = _as.parse_still(await self._ponder_as(lead, prompt, _st.SYSTEM))
+            what = str(ask.get("what"))[:120]
+            if not still:
+                logger.info(
+                    "Asked: what %s asked for (%s) has been gone on with %d times by %s at "
+                    "%s.%s; %s %s, and it stays",
+                    issuer,
+                    what,
+                    goes,
+                    member.id,
+                    n,
+                    k,
+                    lead.id,
+                    "says it is coming nearer" if still is False else "did not say",
+                )
+                continue
+            if _st.pass_on(self.agents_dir, mid, n, k, other.id) is None:
+                continue
+            if self._give_work(
+                other,
+                _as.go_on_text(ask, issuer, "", "", n, k, mid, passed=(name, goes, found)),
+                behind=(_st.CHECK_MARK,),
+            ):
+                _st.went_on(self.agents_dir, mid, n, k)
+            moved += 1
+            logger.info(
+                "Asked: what %s asked for (%s) stood where it was at %s.%s through %d goes "
+                "by %s; it is %s's now",
+                issuer,
+                what,
+                n,
+                k,
+                goes,
+                member.id,
+                other.id,
+            )
+        return moved
 
     def _goes_on(self, member: Agent, n: int, k: int, check: dict[str, Any]) -> int:
         """How many times a member has gone on with a check and finished,

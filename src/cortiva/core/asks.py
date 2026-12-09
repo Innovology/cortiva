@@ -1286,9 +1286,51 @@ GO_ON_MARK = "Go on without the answer"
 # member's hands, is put back in them this often and no oftener: kept
 # moving, not made into a stream of notes that nothing has changed.
 GO_ON_EVERY_H = 3.0
-# Gone on with this many times by one member and still not there, it goes
-# to other hands.
+# Gone on with this many times by one member and still not there, the lead
+# is asked whether it is coming nearer in those hands or is where it was.
+# Where it was, it goes to a colleague's.
 GO_ON_PASS = 3
+
+
+def still_prompt(
+    issuer: str,
+    ask: dict[str, Any],
+    name: str,
+    goes: int,
+    found: str,
+    earlier: list[dict[str, Any]],
+    title: str,
+) -> str:
+    """One small question about one thing asked for: is it moving in the
+    hands it is in? A count alone would take work from a member who makes a
+    part more of it each time; what each go found says which it is."""
+    rows = [
+        f'- {_day(str(e.get("at") or ""))}: "{str(e.get("found"))[:260]}"'
+        for e in earlier[-3:]
+        if isinstance(e, dict) and e.get("found")
+    ]
+    rows.append(f'- now: "{found[:420]}"')
+    return (
+        f"The mission: {title}.\n{issuer}, who set it, asked for: {ask.get('what')} "
+        f"({_times(ask)}).\n{name} has it, has gone on with it {goes} times, and it is not "
+        f"there yet. What {name} found, the latest last:\n" + "\n".join(rows) + "\n\n"
+        f"Is it coming nearer in {name}'s hands, or is it where it was? It is where it was "
+        f"when a go ends at the same thing {name} cannot get past. It is nearer when "
+        "something new was made, or a part more of it is on the real thing.\n"
+        "Answer with one line and nothing else: NEARER or WHERE IT WAS"
+    )
+
+
+def parse_still(answer: str) -> bool | None:
+    """True when it is where it was, False when it is nearer, None with no
+    answer."""
+    for raw in str(answer or "").splitlines():
+        line = " ".join(raw.upper().replace("*", " ").split()).strip(" .:-")
+        if line.startswith("WHERE IT WAS"):
+            return True
+        if line.startswith("NEARER"):
+            return False
+    return None
 
 
 def go_on_text(

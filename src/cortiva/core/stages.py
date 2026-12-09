@@ -530,12 +530,36 @@ def forget_steer(agents_dir: Path, mission_id: str) -> None:
 def went_on(
     agents_dir: Path, mission_id: str, n: int, k: int, *, now: datetime | None = None
 ) -> None:
-    """Going on with a check was put in its member's hands just now."""
+    """Going on with a check was put in its member's hands just now. What
+    it was found to be before this go is kept, a few goes back: whether it
+    is moving shows in how that changes."""
     records = load(agents_dir)
     check = check_of(records.get(str(mission_id)) or {}, n, k)
     if check is not None:
-        check["went_on_at"] = _now(now).isoformat()
+        stamp = _now(now).isoformat()
+        check["went_on_at"] = stamp
+        gone: list[dict[str, str]] = check.setdefault("gone", [])
+        found = _short(check.get("found"), 260)
+        if found and (not gone or gone[-1].get("found") != found):
+            gone.append({"at": str(check.get("at") or stamp), "found": found})
+            del gone[:-4]
         save(agents_dir, records)
+
+
+def still_asked(agents_dir: Path, mission_id: str, n: int, k: int, *, mark: bool = False) -> bool:
+    """Whether a check has been held up for being where it was since it was
+    last found. ``mark`` records that it now has."""
+    records = load(agents_dir)
+    check = check_of(records.get(str(mission_id)) or {}, n, k)
+    if check is None:
+        return True
+    seen = f"{check.get('who')}|{check.get('at')}"
+    if check.get("still_asked") == seen:
+        return True
+    if mark:
+        check["still_asked"] = seen
+        save(agents_dir, records)
+    return False
 
 
 def pass_on(
@@ -558,6 +582,7 @@ def pass_on(
         {"from": str(check.get("who") or ""), "at": stamp, "found": _short(check.get("found"), 320)}
     )
     check["who"] = to
+    check.pop("gone", None)
     save(agents_dir, records)
     return check
 

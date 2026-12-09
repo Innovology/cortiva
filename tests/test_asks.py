@@ -1022,7 +1022,9 @@ def test_what_a_lead_says_can_be_seen_is_weighed_by_a_colleague(tmp_path: Path) 
 
 
 def test_what_stood_still_in_one_members_hands_goes_to_a_colleagues(tmp_path: Path) -> None:
-    fab, _asked = _fabric(tmp_path, {}, {})
+    answers = {"Is it coming nearer in Ana's hands": "NEARER"}
+    fab, asked = _fabric(tmp_path, answers, {})
+    lead = fab.agents["lead"]
     mission = ms.load(tmp_path)[0]
     record = _record()
     st.add_check(record, 2, "Olu asked for this: buttons on the page. Is it there?", "ana", ask=1)
@@ -1040,60 +1042,98 @@ def test_what_stood_still_in_one_members_hands_goes_to_a_colleagues(tmp_path: Pa
         },
         [(asks.WANTS, "buttons on the page that look like buttons", 0)],
     )
+
+    def found(text: str) -> None:
+        ok, _said, _fixes = st.record_found(
+            tmp_path, "m-1", 2, 2, "ana", order="not-in-order", found=text, fix="get it on the page"
+        )
+        assert ok
+
+    found("My change is approved by two colleagues and waits on a pass only I could give.")
+    ana, ben = fab.agents["ana"], fab.agents["ben"]
+    (tmp_path / "ana").mkdir(exist_ok=True)
+
+    def go() -> None:
+        """Ana finishes going on with it, and enough time passes for another go."""
+        live = st.of(tmp_path, "m-1")
+        st.check_of(live, 2, 2).pop("went_on_at", None)
+        st.save(tmp_path, {"m-1": live})
+        for t in ana.task_queue.tasks:
+            if t.description.startswith(asks.GO_ON_MARK) and t.status != "done":
+                t.status = "done"
+                fab._record_done(ana, t)
+
+    def hand_on() -> int:
+        return asyncio.run(fab._hand_on_what_stands_still(lead, mission))
+
+    # Her text says how a thing that waits only because it is hers gets through.
+    assert fab._keep_asks_moving(mission, st.of(tmp_path, "m-1")) == 1
+    first = _descriptions(fab, "ana")[-1]
+    assert first.startswith("Go on without the answer 2.2:")
+    assert "If it waits only because it is yours" in first and "keep the passing" in first
+    # Gone on with twice, nobody is asked anything: it is hers.
+    go()
+    assert fab._keep_asks_moving(mission, st.of(tmp_path, "m-1")) == 1
+    go()
+    assert hand_on() == 0 and not asked
+    assert fab._keep_asks_moving(mission, st.of(tmp_path, "m-1")) == 1
+    go()
+    # Three times: the lead is asked whether it is moving, from what each go found.
+    check = st.check_of(st.of(tmp_path, "m-1"), 2, 2)
+    assert fab._goes_on(ana, 2, 2, check) == asks.GO_ON_PASS
+    assert hand_on() == 0
+    put = asked[-1]
+    assert "Ana has it, has gone on with it 3 times, and it is not there yet." in put
+    assert '- now: "My change is approved by two colleagues and waits on a pass' in put
+    assert put.rstrip().endswith("NEARER or WHERE IT WAS")
+    # Nearer, it stays hers, and the lead is not asked again until something new is found.
+    assert st.check_of(st.of(tmp_path, "m-1"), 2, 2)["who"] == "ana"
+    count = len(asked)
+    assert hand_on() == 0 and len(asked) == count
+    # Found again where it was, she is asked again, and now it changes hands:
+    # to a member who does the work, before the lead who steers it.
+    found("Nothing has changed: it still waits on the pass that only I could give to it.")
+    said = iter(["WHERE IT WAS", "NEARER"])
+
+    async def wavering(agent, prompt: str, system: str, *, quick: bool = False) -> str:
+        asked.append(prompt)
+        return next(said)
+
+    steady = fab._ponder_as
+    fab._ponder_as = wavering
+    # Said to be where it was once and nearer once, it stays.
+    assert hand_on() == 0 and len(asked) == count + 2
+    fab._ponder_as = steady
+    assert st.check_of(st.of(tmp_path, "m-1"), 2, 2)["who"] == "ana"
+    # A colleague's weighing of what she put there is not her standing still.
     ok, _said, _fixes = st.record_found(
         tmp_path,
         "m-1",
         2,
         2,
-        "ana",
+        "lead",
         order="not-in-order",
-        found="My change is approved by two colleagues and waits on a pass only I could give.",
-        fix="get the change onto the page",
+        found="lead weighed what ana said was there, and it is not yet what was asked for.",
+        fix="make the buttons filled",
     )
-    assert ok
-    ana, ben = fab.agents["ana"], fab.agents["ben"]
-    (tmp_path / "ana").mkdir(exist_ok=True)
-
-    def go(count: int) -> None:
-        live = st.of(tmp_path, "m-1")
-        check = st.check_of(live, 2, 2)
-        check.pop("went_on_at", None)
-        st.save(tmp_path, {"m-1": live})
-        for q in (ana.task_queue.tasks, ben.task_queue.tasks, fab.agents["lead"].task_queue.tasks):
-            for t in q:
-                if t.description.startswith(asks.GO_ON_MARK):
-                    t.status = "done"
-                    if q is ana.task_queue.tasks and count:
-                        fab._record_done(ana, t)
-                        count -= 1
-
-    # Twice gone on with and still not there, it is hers again; her text says how a
-    # thing that waits only because it is hers gets through.
-    assert fab._keep_asks_moving(mission, st.of(tmp_path, "m-1")) == 1
-    first = _descriptions(fab, "ana")[-1]
-    assert first.startswith("Go on without the answer 2.2:")
-    assert "If it waits only because it is yours" in first and "keep the passing" in first
-    go(1)
-    assert fab._keep_asks_moving(mission, st.of(tmp_path, "m-1")) == 1
-    go(1)
-    assert fab._keep_asks_moving(mission, st.of(tmp_path, "m-1")) == 1
-    assert not any(d.startswith(asks.GO_ON_MARK) for d in _descriptions(fab, "ben"))
-    go(1)
-    # Three times, and it changes hands: to a colleague who has not had it.
-    assert fab._goes_on(ana, 2, 2, st.check_of(st.of(tmp_path, "m-1"), 2, 2)) == asks.GO_ON_PASS
-    assert fab._keep_asks_moving(mission, st.of(tmp_path, "m-1")) == 1
+    assert ok and hand_on() == 0 and len(asked) == count + 2
+    found("Still nothing new: it waits, as before, on the pass that only I could give it.")
+    answers["Is it coming nearer in Ana's hands"] = "**WHERE IT WAS**"
+    count = len(asked)
+    assert hand_on() == 1 and len(asked) == count + 2
+    assert "waits on a pass only I could give" in asked[-1]  # what an earlier go found
     check = st.check_of(st.of(tmp_path, "m-1"), 2, 2)
-    # A member who does the work before the lead, who steers it.
     assert check["who"] == "ben" and check["passed"][0]["from"] == "ana"
     handed = _descriptions(fab, "ben")[-1]
     assert handed.startswith("Go on without the answer 2.2:")
     assert "It stood still in Ana's hands through 3 goes, and is yours now." in handed
-    assert "waits on a pass only I could give" in handed
+    assert "it waits, as before, on the pass that only I could give it" in handed
     assert "a yes that Ana cannot give to Ana's own work, Ana can give to yours" in handed
     # In its new hands the count starts again, and it does not go back to who had it.
-    assert fab._goes_on(ben, 2, 2, check) == 0
+    assert fab._goes_on(ben, 2, 2, check) == 0 and hand_on() == 0
     team = fab._mission_team(mission)
     assert fab._other_hands(team, check, lead="lead").id == "lead"
     check["passed"].append({"from": "ben"})
     check["who"] = "lead"
     assert fab._other_hands(team, check, lead="lead") is None
+    assert asks.parse_still("no idea") is None and asks.parse_still("Nearer.") is False
