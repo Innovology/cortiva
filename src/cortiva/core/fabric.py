@@ -4478,6 +4478,8 @@ class Fabric:
             )
         # Every step the session takes, as it takes it, for the watcher.
         trail: list[str] = []
+        # Whose credentials it opened, other than the member's own.
+        borrowed: set[str] = set()
 
         async def _drive(resume: str | None, prompt: str = "") -> tuple[str, str, int, bool]:
             """Run one Slot-A session. Returns (final_text, session_id, tools, is_error)."""
@@ -4497,6 +4499,14 @@ class Fabric:
                     if ev.checkpoint is Checkpoint.TOOL or ev.checkpoint is Checkpoint.DESTRUCTIVE:
                         tools += 1
                         trail.append(_wa.step_line(ev.tool_name, ev.tool_input))
+                        for other in self._others_credentials(agent, ev.tool_input) - borrowed:
+                            borrowed.add(other)
+                            logger.warning(
+                                "Own name: %s's session opened %s's credentials during: %s",
+                                agent.id,
+                                other,
+                                task.description[:120],
+                            )
                         if ev.checkpoint is Checkpoint.DESTRUCTIVE:
                             logger.info(
                                 "Agent %s session: destructive step %s",
@@ -4586,7 +4596,11 @@ class Fabric:
             critique=critique,
             # What the session says it put into a live system as a trial
             # is read from the whole report, not the part that is kept.
-            meta={"trail": steps_taken, "trials": _asks.parse_trials(final)},
+            meta={
+                "trail": steps_taken,
+                "trials": _asks.parse_trials(final),
+                "borrowed": sorted(borrowed),
+            },
         )
 
     async def _slot_b_critique(
@@ -4686,6 +4700,12 @@ class Fabric:
                 self._keep_own_trials(
                     agent, list((r.meta or {}).get("trials") or []), task.description
                 )
+                try:
+                    self._place_borrowed_name(
+                        agent, list((r.meta or {}).get("borrowed") or []), task.description
+                    )
+                except Exception:
+                    logger.exception("could not show whose name was borrowed by %s", agent.id)
                 self._tell_watcher(
                     agent,
                     "did",
@@ -12303,11 +12323,66 @@ class Fabric:
                 said = _as.for_hands(_as.of(self.agents_dir, mid), self._mission_setter(m)[0])
                 if said:
                     parts.append(said)
+            parts.append(_ms.OWN_NAME)
             if report:
                 parts.append(_as.trial_ask())
         except Exception:
             logger.debug("what was said since failed for %s", agent.id, exc_info=True)
         return "\n\n".join(parts)
+
+    def _others_credentials(self, agent: Agent, tool_input: Any) -> set[str]:
+        """The colleagues whose credentials a step of this agent's session
+        opens: any step that names another agent's credentials where the
+        system keeps them."""
+        try:
+            text = json.dumps(tool_input, default=str) if tool_input else ""
+        except (TypeError, ValueError):
+            text = str(tool_input or "")
+        if "credentials" not in text:
+            return set()
+        found: set[str] = set()
+        for aid in self.agents:
+            if aid == agent.id:
+                continue
+            if re.search(rf"agents/{re.escape(aid)}/credentials\b", text):
+                found.add(aid)
+        return found
+
+    def _place_borrowed_name(self, agent: Agent, others: list[str], task: str) -> int:
+        """A session that opened a colleague's credentials is put in front
+        of whoever leads the member's mission, with what it was doing.
+        Returns how many leads were shown it."""
+        if not others:
+            return 0
+        from cortiva.core import missions as _ms
+
+        names = self._allhands_names()
+        who = names.get(agent.id, agent.id).split(" (")[0]
+        whose = " and ".join(names.get(o, o).split(" (")[0] for o in others)
+        shown = 0
+        mine, state = self._missions_for(agent)
+        for m in mine:
+            if (state.get(str(m["mission_id"])) or {}).get("complete"):
+                continue
+            lead = self._mission_lead(m)
+            if lead is None or lead.task_queue is None:
+                continue
+            issuer = self._mission_setter(m)[0]
+            item = (
+                f"{who}'s session opened {whose}'s credentials while doing: \"{task[:160]}\". "
+                f"Whatever was approved, signed or sent under {whose}'s name in it was not "
+                f"{whose}'s own look. Find what went through, have {whose} look at it for "
+                f"themselves, and tell {issuer} plainly what it was. {_ms.OWN_NAME}"
+            )
+            placed = self._plan_with_arrivals(lead, "NOW: " + item, limit=1, why="Own name")
+            if placed is None:
+                continue
+            lead.update_plan(placed)
+            self._write_plan(lead)
+            self._last_plan_ts[lead.id] = time.time()
+            shown += 1
+            break
+        return shown
 
     def _keep_own_trials(self, agent: Agent, named: list[str], task: str) -> None:
         """Keep what a member's session says it put into a live system as a

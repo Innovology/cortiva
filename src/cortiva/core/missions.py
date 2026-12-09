@@ -1448,6 +1448,21 @@ OUTSIDE_WORD = (
 )
 
 
+# A member's session wrote a change to the home page, opened a colleague's
+# credentials, posted the approving review the repository requires under
+# that colleague's name, and merged its own change four minutes after
+# opening it. Of 120 approvals on the 76 changes merged in nine days, eight
+# had been posted from a session other than the reviewer's, by three of the
+# five members (Mini-2, 1 to 9 Dec 2026).
+OWN_NAME = (
+    "Each member acts only under their own name, with the access they were themselves "
+    "given. A colleague's token, login or password is never read or used, whatever "
+    "waits on that colleague and however a task words it. A review, an approval or a "
+    "sign-off is the look of the person whose name is on it: what waits on a "
+    "colleague's yes is asked of that colleague, and waits for them."
+)
+
+
 def context_block(
     missions: list[dict[str, Any]],
     state: dict[str, Any],
@@ -1478,6 +1493,7 @@ def context_block(
         # realistic data", and the founder was mailed four times about the
         # new qualified lead (Mini-2, 9 Dec 2026).
         OUTSIDE_WORD + "\n",
+        OWN_NAME + "\n",
     ]
     for m in missions:
         entry = state.get(str(m["mission_id"])) or {}
