@@ -8843,6 +8843,8 @@ class Fabric:
         for hours, rid, w in await self._team_waits(reports):
             if hours * 3600.0 < self._GITHUB_CHASE_AFTER_S:
                 break
+            if self.resource_guard.stopped(rid) is not None:
+                continue
             key = f"ask:{rid}:{w['key']}"
             if now < mine.get(key, 0.0):
                 continue
@@ -10190,6 +10192,10 @@ class Fabric:
                             logger.exception("could not apply what was stopped on %s", mid)
                         record = _st.of(self.agents_dir, mid) or record
                     try:
+                        self._place_who_is_stopped(lead, m)
+                    except Exception:
+                        logger.exception("could not show who is stopped on %s", mid)
+                    try:
                         await self._weigh_claims(lead, m)
                     except Exception:
                         logger.exception("could not weigh what was said to be there on %s", mid)
@@ -10520,7 +10526,11 @@ class Fabric:
         team = self._mission_team(mission)
         title = str(mission.get("title") or "")
         moved = 0
-        for n, k, check in _st.standing_still(record, 0.0):
+        standing = _st.standing_still(record, 0.0)
+        holds: dict[str, int] = {}
+        for _n, _k, c in standing:
+            holds[str(c.get("who") or "")] = holds.get(str(c.get("who") or ""), 0) + 1
+        for n, k, check in standing:
             member = self.agents.get(str(check.get("who") or ""))
             ask = _as.ask_of(ledger, int(check["ask"]))
             if member is None or ask is None or ask.get("state") != _as.OPEN or ask.get("claim"):
@@ -10533,7 +10543,7 @@ class Fabric:
             # answer to the weighing comes first.
             if str(check.get("by") or member.id) != member.id:
                 continue
-            other = self._other_hands(team, check, lead=lead.id)
+            other = self._other_hands(team, check, lead=lead.id, holds=holds)
             if other is None or _st.still_asked(self.agents_dir, mid, n, k, mark=True):
                 continue
             name = next((nm for aid, nm, _ in team if aid == member.id and nm), member.id)
@@ -10565,6 +10575,8 @@ class Fabric:
                 continue
             if _st.pass_on(self.agents_dir, mid, n, k, other.id) is None:
                 continue
+            holds[member.id] = holds.get(member.id, 1) - 1
+            holds[other.id] = holds.get(other.id, 0) + 1
             if self._give_work(
                 other,
                 _as.go_on_text(ask, issuer, "", "", n, k, mid, passed=(name, goes, found)),
@@ -10606,19 +10618,97 @@ class Fabric:
         )
 
     def _other_hands(
-        self, team: list[tuple[str, str, str]], check: dict[str, Any], *, lead: str = ""
+        self,
+        team: list[tuple[str, str, str]],
+        check: dict[str, Any],
+        *,
+        lead: str = "",
+        holds: dict[str, int] | None = None,
     ) -> Agent | None:
-        """A member of the team who has not yet had a check: the members
-        who do the work in the team's order, and the lead after them. None
-        when all have had it."""
+        """A member of the team who has not yet had a check and is working:
+        of the members who do the work, whoever holds fewest of the things
+        asked for that are not yet there (``holds``), in the team's order
+        where they hold the same, and the lead after them. None when all
+        have had it.
+
+        Taken in the team's order alone, four things went to the first
+        member within half an hour, and that member had been stopped by the
+        system for eight hours (Mini-2, 9 Dec 2026)."""
         had = {str(check.get("who") or "")} | {
             str(p.get("from") or "") for p in check.get("passed") or [] if isinstance(p, dict)
         }
-        order = [aid for aid, _, _ in team if aid != lead] + [lead]
+        doing = [aid for aid, _, _ in team if aid != lead]
+        doing.sort(key=lambda aid: (holds or {}).get(aid, 0))
         return next(
-            (self.agents[aid] for aid in order if aid and aid not in had and aid in self.agents),
+            (
+                self.agents[aid]
+                for aid in [*doing, lead]
+                if aid
+                and aid not in had
+                and aid in self.agents
+                and self.resource_guard.stopped(aid) is None
+            ),
             None,
         )
+
+    # Put before the lead again this often while a member stays stopped.
+    _STOPPED_SAY_EVERY_S = 4 * 3600.0
+
+    def _stopped_in_team(self, team: list[tuple[str, str, str]]) -> dict[str, str]:
+        """For each member of a team the system has stopped until someone
+        puts it right: since when and why, in a sentence."""
+        from datetime import UTC
+
+        out: dict[str, str] = {}
+        for aid, _name, _role in team:
+            stop = self.resource_guard.stopped(aid)
+            if stop is None or not stop[2]:
+                continue
+            at = datetime.fromtimestamp(stop[0], UTC)
+            when = f"{at.day} {at:%b %H:%M} UTC"
+            out[aid] = f"stopped by the system since at least {when} and cannot work: {stop[1]}"
+        return out
+
+    def _place_who_is_stopped(self, lead: Agent, mission: dict[str, Any]) -> int:
+        """A member of the team whose every cycle the system refuses is put
+        at the head of the lead's list with the reason: once, and again
+        every four hours while it lasts. Returns how many were placed.
+
+        A team's two busiest members were refused every cycle for ten hours
+        over the size of the record their own sessions keep. The only trace
+        was a line in the log: the lead went on turning work to both, and
+        was given one of them to ask what was in the way (Mini-2, 9 Dec
+        2026)."""
+        if lead.task_queue is None:
+            return 0
+        team = self._mission_team(mission)
+        issuer = self._mission_setter(mission)[0]
+        said: dict[str, float] = self.__dict__.setdefault("_stopped_said", {})
+        stopped = self._stopped_in_team(team)
+        for aid in [a for a in said if a not in stopped]:
+            del said[aid]
+        now = time.time()
+        placed_n = 0
+        for aid, name, _role in team:
+            if aid not in stopped or aid == lead.id or now < said.get(aid, 0.0):
+                continue
+            who = name or aid
+            item = (
+                f"{who} is {stopped[aid]}. Asking {who} gets no answer and what {who} holds "
+                f"stands still while it lasts. It is not {who}'s doing and it does not pass "
+                f"by waiting: tell {issuer} today, once, with the reason as it is given "
+                "here, and give what cannot wait to someone who is working"
+            )
+            placed = self._plan_with_arrivals(lead, "NOW: " + item, limit=1, why="Stopped")
+            if placed is None:
+                continue
+            said[aid] = now + self._STOPPED_SAY_EVERY_S
+            lead.update_plan(placed)
+            self._write_plan(lead)
+            self._last_plan_ts[lead.id] = time.time()
+            placed_n += 1
+            logger.warning("Stopped: %s is shown that %s is %s", lead.id, aid, stopped[aid])
+        return placed_n
 
     async def _weigh_claims(self, lead: Agent, mission: dict[str, Any]) -> None:
         """Have what a member says is there weighed against the setter's own
@@ -10963,6 +11053,7 @@ class Fabric:
                     self._what_is_held(lead),
                     asked,
                     issuer,
+                    self._stopped_in_team(team),
                 ),
                 _st.SYSTEM,
             )
@@ -15549,7 +15640,23 @@ class Fabric:
             # Pre-cycle resource check
             ts = self.timesheet_manager.get(aid)
             hours = ts.today().total_hours
+            was = self.resource_guard.stopped(aid)
             blocked = self.resource_guard.pre_cycle_check(aid, hours_today=hours)
+            stop = self.resource_guard.stopped(aid)
+            if stop is not None and was is None and stop[2]:
+                logger.warning(
+                    "Stopped: every cycle of %s is refused from now until someone puts it "
+                    "right: %s",
+                    aid,
+                    stop[1],
+                )
+            elif was is not None and stop is None and was[2]:
+                logger.warning(
+                    "Stopped: %s works again, after %.1f hours refused (%s)",
+                    aid,
+                    (time.time() - was[0]) / 3600.0,
+                    was[1],
+                )
             if blocked:
                 logger.info("Cycle blocked for %s: %s", aid, blocked)
                 self._emit("resource.blocked", agent_id=aid, reason=blocked)

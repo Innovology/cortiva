@@ -1107,6 +1107,7 @@ def review_prompt(
     holds: str = "",
     asked: str = "",
     issuer: str = "",
+    stopped: dict[str, str] | None = None,
 ) -> str:
     """The steering ask: what was found, what each member did, what now.
     ``said`` is how the last stand-up closed, when one was held since;
@@ -1127,7 +1128,14 @@ def review_prompt(
     from cortiva.core import asks as _as
 
     did = "\n".join(
-        f"- {aid}: " + ("; ".join(f'"{d[:110]}"' for d in finished.get(aid) or []) or "nothing")
+        f"- {aid}: "
+        + ("; ".join(f'"{d[:110]}"' for d in finished.get(aid) or []) or "nothing")
+        + (
+            f". {aid} is {stopped[aid]}. Nothing new is turned to {aid} while it lasts, and "
+            f"what {aid} holds that cannot wait goes to someone who is working"
+            if stopped and aid in stopped
+            else ""
+        )
         for aid, _name, _role in team
     )
     who = issuer or "whoever set the mission"

@@ -13,6 +13,7 @@ from cortiva.core import asks
 from cortiva.core import missions as ms
 from cortiva.core import stages as st
 from cortiva.core.agent import TaskQueue, plan_in_view
+from cortiva.core.resource_guard import ResourceGuard
 
 OWNER = "olu@shops.example"
 MISSION = {
@@ -322,6 +323,7 @@ def _fabric(tmp_path: Path, answers: dict[str, str], reads: dict[str, str]):
         {"id": "ben", "first": "Ben", "role": "Clerk"},
     ]
     fab._emit = lambda *a, **k: None
+    fab.resource_guard = ResourceGuard(tmp_path)
     asked: list[str] = []
 
     async def ponder(agent, prompt: str, system: str, *, quick: bool = False) -> str:

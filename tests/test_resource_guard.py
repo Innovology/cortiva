@@ -224,3 +224,132 @@ class TestDiskMeasurement:
 
         monkeypatch.setattr(rg, "_DISK_CACHE_TTL_S", 0.0)
         assert guard._agent_disk_mb("agent-1") == pytest.approx(1.0)
+
+    def test_the_record_a_session_keeps_is_not_counted(self, tmp_path: Path) -> None:
+        # One conversation resumed for every task: 443MB after a month, and
+        # every cycle of the team's two busiest members refused (2026-12-09).
+        guard = ResourceGuard(tmp_path)
+        guard.load({"defaults": {"max_disk_mb": 0.005}})
+        kept = tmp_path / "agent-1" / "workspace" / ".claude" / "projects" / "p"
+        kept.mkdir(parents=True)
+        (kept / "session.jsonl").write_bytes(b"x" * 100_000)
+
+        assert guard.pre_cycle_check("agent-1") is None
+        assert guard.stopped("agent-1") is None
+
+
+class TestStopped:
+    def test_a_refusal_that_lasts_is_known_with_its_reason_until_it_is_put_right(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(rg, "_DISK_CACHE_TTL_S", 0.0)
+        guard = ResourceGuard(tmp_path)
+        guard.load({"defaults": {"max_disk_mb": 1}})
+        big = tmp_path / "agent-1" / "dump.bin"
+        big.parent.mkdir(parents=True)
+        big.write_bytes(b"x" * 2 * 1_048_576)
+
+        assert guard.stopped("agent-1") is None
+        assert "disk quota" in (guard.pre_cycle_check("agent-1") or "")
+        since, why, lasting = guard.stopped("agent-1") or (0.0, "", False)
+        assert lasting and why == "its folder holds 2MB and the system allows 1MB"
+        assert guard.status("agent-1")["stopped"]["why"] == why
+        # Refused again, it has been stopped since the first time.
+        guard.reset_heartbeat()
+        assert guard.pre_cycle_check("agent-1") is not None
+        assert (guard.stopped("agent-1") or (0.0,))[0] == since
+        # Put right, it works, and nothing says otherwise.
+        big.unlink()
+        assert guard.pre_cycle_check("agent-1") is None
+        assert guard.stopped("agent-1") is None and guard.status("agent-1")["stopped"] is None
+
+    def test_a_days_hours_worked_passes_by_itself_and_pacing_says_nothing(
+        self, tmp_path: Path
+    ) -> None:
+        guard = ResourceGuard(tmp_path)
+        assert guard.pre_cycle_check("agent-1", hours_today=12.5) is not None
+        _since, why, lasting = guard.stopped("agent-1") or (0.0, "", True)
+        assert not lasting and why == "it has worked its hours for today (12.5 of 12)"
+        assert guard.pre_cycle_check("agent-1") is None and guard.stopped("agent-1") is None
+        # A second cycle in one heartbeat is held to the next: the agent works.
+        guard._state_for("agent-1").cycles_this_heartbeat = 1
+        assert "max cycles per heartbeat" in (guard.pre_cycle_check("agent-1") or "")
+        assert guard.stopped("agent-1") is None
+
+
+def test_a_member_the_system_stops_is_shown_to_the_lead_and_handed_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from cortiva.adapters.memory.inmemory import InMemoryAdapter
+    from cortiva.core import stages as st
+    from cortiva.core.agent import TaskQueue
+    from cortiva.core.fabric import Fabric
+
+    monkeypatch.setattr(rg, "_DISK_CACHE_TTL_S", 0.0)
+    f = Fabric(agents_dir=tmp_path / "agents", memory=InMemoryAdapter(), consciousness=AsyncMock())
+    for name in ("lead", "ana", "ben"):
+        f.register_agent(name).task_queue = TaskQueue(tasks=[])
+    f._load_directory_cards = lambda: [
+        {"id": "lead", "first": "Lena", "role": "Lead"},
+        {"id": "ana", "first": "Ana", "role": "Bookkeeper"},
+        {"id": "ben", "first": "Ben", "role": "Clerk"},
+    ]
+    mission = {
+        "mission_id": "m-1",
+        "title": "Books closed each month",
+        "intent": "The owner can rely on the month's accounts.",
+        "issued_by": {"name": "Olu", "role": "owner"},
+        "team": ["lead", "ana", "ben"],
+        "owner": "lead",
+    }
+    lead = f.agents["lead"]
+    team = f._mission_team(mission)
+    held_by_someone_else = {"who": "zed"}
+
+    # All working: the team's order, and whoever holds fewest before that.
+    assert f._other_hands(team, held_by_someone_else, lead="lead").id == "ana"
+    holds = {"ana": 2, "ben": 1}
+    assert f._other_hands(team, held_by_someone_else, lead="lead", holds=holds).id == "ben"
+    assert f._place_who_is_stopped(lead, mission) == 0
+
+    # Ana's folder goes over what the system allows: every cycle of hers is refused.
+    f.resource_guard.load({"defaults": {"max_disk_mb": 1}})
+    big = f.agents["ana"].directory / "dump.bin"
+    big.write_bytes(b"x" * 2 * 1_048_576)
+    assert f.resource_guard.pre_cycle_check("ana") is not None
+    stopped = f._stopped_in_team(team)
+    assert list(stopped) == ["ana"]
+    assert stopped["ana"].startswith("stopped by the system since at least ")
+    assert stopped["ana"].endswith("cannot work: its folder holds 2MB and the system allows 1MB")
+    # Nothing is handed to her, though she holds least.
+    assert f._other_hands(team, held_by_someone_else, lead="lead", holds={"ben": 3}).id == "ben"
+    # The lead is shown it once, with the reason and who to tell.
+    assert f._place_who_is_stopped(lead, mission) == 1
+    item = next(
+        t.description for t in lead.task_queue.tasks if "stopped by the system" in t.description
+    )
+    assert item.startswith("Ana is stopped by the system since at least ")
+    assert "its folder holds 2MB and the system allows 1MB" in item
+    assert "It is not Ana's doing" in item and "tell Olu today, once" in item
+    assert f._place_who_is_stopped(lead, mission) == 0
+    # And reads it where she steers, beside what Ana finished.
+    record = st.lay_out(
+        mission,
+        "lead",
+        "The owner reads accounts she can rely on",
+        [("Each is entered and coded", True, "share", "NOT KNOWN", ["codes match"], [])],
+    )
+    steer = st.review_prompt(mission, record, team, {}, stopped=stopped)
+    assert "- ana: nothing. ana is stopped by the system since at least " in steer
+    assert "Nothing new is turned to ana while it lasts" in steer
+    assert "- ben: nothing" in steer and "ben is stopped" not in steer
+
+    # Put right, she works again and is first in the team's order as before.
+    big.unlink()
+    f.resource_guard.reset_heartbeat()
+    assert f.resource_guard.pre_cycle_check("ana") is None
+    assert f._stopped_in_team(team) == {}
+    assert f._other_hands(team, held_by_someone_else, lead="lead").id == "ana"
+    assert f._place_who_is_stopped(lead, mission) == 0 and "ana" not in f._stopped_said

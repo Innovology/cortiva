@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from cortiva.core import stages as st
+from cortiva.core.resource_guard import ResourceGuard
 
 MISSION = {
     "mission_id": "m-1",
@@ -250,6 +251,7 @@ def _fabric(tmp_path: Path, monkeypatch, answers: dict[str, str]):
 
     fab = Fabric.__new__(Fabric)
     fab.agents_dir = tmp_path
+    fab.resource_guard = ResourceGuard(tmp_path)
     fab.agents = {
         n: SimpleNamespace(id=n, directory=tmp_path / n, task_queue=TaskQueue(tasks=[]))
         for n in ("lead", "ana", "ben")

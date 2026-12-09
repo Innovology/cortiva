@@ -44,7 +44,12 @@ logger = logging.getLogger("cortiva.resource_guard")
 # Node-provisioned git clones (per-agent dev env) are a managed cache sized by
 # the repos themselves, not agent output. Counting them put every engineer over
 # the 500MB default (cto 762MB, willow ~3GB) and refused all their cycles.
-_DISK_EXCLUDE: tuple[tuple[str, ...], ...] = (("workspace", "repos"),)
+# The record an agent's own Claude session keeps sits beside them: one
+# conversation resumed for every task, 443MB after a month for the member of a
+# team who ran most sessions. Counted, it refused every cycle of that team's
+# two busiest members for ten hours (Mini-2, 9 Dec 2026). Both are the
+# system's working state, not what the agent has made.
+_DISK_EXCLUDE: tuple[tuple[str, ...], ...] = (("workspace", "repos"), ("workspace", ".claude"))
 
 # The quota is checked before every cycle; walking a multi-GB tree each 30s
 # heartbeat is heavy work on the hot path. Disk grows slowly — cache it.
@@ -107,6 +112,7 @@ class ResourceGuard:
         self._overrides: dict[str, ResourceLimits] = {}
         self._state: dict[str, AgentResourceState] = {}
         self._disk_cache: dict[str, tuple[float, float]] = {}
+        self._stopped: dict[str, tuple[float, str, bool]] = {}
 
     def load(self, config: dict[str, Any]) -> None:
         """Load limits from the ``resource_limits`` config section."""
@@ -160,9 +166,11 @@ class ResourceGuard:
         state = self._state_for(agent_id)
 
         if state.suspended:
+            self._refused(agent_id, "the system suspended it after it went over its limits")
             return f"Agent {agent_id} is suspended due to resource violations"
 
-        # Max cycles per heartbeat
+        # Max cycles per heartbeat: pacing within one heartbeat, over at the
+        # next, and no word on whether the agent works.
         if state.cycles_this_heartbeat >= limits.max_cycles_per_heartbeat:
             return (
                 f"Agent {agent_id} exceeded max cycles per heartbeat "
@@ -171,6 +179,12 @@ class ResourceGuard:
 
         # Max hours per day
         if hours_today >= limits.max_hours_per_day:
+            self._refused(
+                agent_id,
+                f"it has worked its hours for today ({hours_today:.1f} of "
+                f"{limits.max_hours_per_day:.0f})",
+                lasting=False,
+            )
             return (
                 f"Agent {agent_id} exceeded max hours per day "
                 f"({hours_today:.1f}h >= {limits.max_hours_per_day}h)"
@@ -180,12 +194,31 @@ class ResourceGuard:
         disk_mb = self._agent_disk_mb(agent_id)
         if disk_mb > limits.max_disk_mb:
             state.violations.append(f"disk:{disk_mb:.0f}MB>{limits.max_disk_mb:.0f}MB")
+            self._refused(
+                agent_id,
+                f"its folder holds {disk_mb:.0f}MB and the system allows "
+                f"{limits.max_disk_mb:.0f}MB",
+            )
             return (
                 f"Agent {agent_id} exceeded disk quota "
                 f"({disk_mb:.0f}MB > {limits.max_disk_mb:.0f}MB)"
             )
 
+        self._stopped.pop(agent_id, None)
         return None
+
+    def _refused(self, agent_id: str, why: str, *, lasting: bool = True) -> None:
+        since = self._stopped[agent_id][0] if agent_id in self._stopped else time.time()
+        self._stopped[agent_id] = (since, why, lasting)
+
+    def stopped(self, agent_id: str) -> tuple[float, str, bool] | None:
+        """Since when (epoch seconds) every cycle of an agent has been
+        refused, why in plain words, and whether it lasts until a person
+        puts it right. None while the agent works.
+
+        A refusal repeats at every heartbeat and the agent it stops is the
+        one who cannot say so: whoever leads them has to be shown it."""
+        return self._stopped.get(agent_id)
 
     # ------------------------------------------------------------------
     # Cycle wrapper
@@ -333,6 +366,11 @@ class ResourceGuard:
                 "consciousness_calls_this_cycle": state.consciousness_calls_this_cycle,
             },
             "suspended": state.suspended,
+            "stopped": (
+                {"since": stop[0], "why": stop[1], "lasting": stop[2]}
+                if (stop := self._stopped.get(agent_id)) is not None
+                else None
+            ),
         }
 
     def all_status(self) -> dict[str, dict[str, Any]]:
