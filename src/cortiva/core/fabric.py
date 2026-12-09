@@ -10194,12 +10194,6 @@ class Fabric:
                     except Exception:
                         logger.exception("could not weigh what was said to be there on %s", mid)
                     record = _st.of(self.agents_dir, mid) or record
-                    # What they have told the team is so, a few messages a
-                    # pass. Nothing waits on it.
-                    try:
-                        await self._read_says(lead, m)
-                    except Exception:
-                        logger.exception("could not read what was told on %s", mid)
                     asked_at = str(_as.of(self.agents_dir, mid).get("asked_at") or "")
                     if not unread and _st.review_due(record, asked_at=asked_at):
                         await self._steer_stages(lead, m)
@@ -10210,6 +10204,13 @@ class Fabric:
                     except Exception:
                         logger.exception("could not hand on what stands still on %s", mid)
                     self._keep_asks_moving(m, _st.of(self.agents_dir, mid) or record)
+                    # What they have told the team is so, a few messages a
+                    # pass, last: each is deliberated, and nothing waits on
+                    # it. What is kept brings the lead back to steer.
+                    try:
+                        await self._read_says(lead, m)
+                    except Exception:
+                        logger.exception("could not read what was told on %s", mid)
                 except Exception:
                     logger.exception("stages failed for mission %s", mid)
 
