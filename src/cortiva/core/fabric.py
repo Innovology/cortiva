@@ -1629,8 +1629,9 @@ class Fabric:
             result["conscious_call"] = True
             return result
 
-        # Agent decides what to work on next
-        task = agent.next_task()
+        # Agent decides what to work on next: after any look a colleague's
+        # finished work is waiting on.
+        task = self._longest_owed_review(agent) or agent.next_task()
         if task is None:
             # Queue cleared — but "finished the list" is NOT "done for the day".
             # A capable colleague who's cleared their plate looks for the next
@@ -8742,6 +8743,35 @@ class Fabric:
 
     # A step owed this long goes to the head of the checklist.
     _GITHUB_HEAD_AFTER_S = 3 * 3600.0
+
+    def _longest_owed_review(self, agent: Agent) -> Task | None:
+        """The review GitHub shows this agent owes that has waited longest,
+        when it is on their list and not yet taken up. It is their next
+        thing, wherever it stands on the list: a colleague's finished work
+        waits on it.
+
+        Moved to the head of the list, a review was passed again by each
+        urgent thing that arrived after it. The home page the setter had
+        asked for waited eighty minutes third from the top of the list of
+        the one member whose approval every merge needs, while four newer
+        items were taken before it (Mini-2, 9 Dec 2026). Read from what was
+        last seen on GitHub; nothing is fetched here."""
+        seen = (getattr(self, "_github_seen", None) or {}).get(agent.id)
+        if not seen or agent.task_queue is None:
+            return None
+        owed = {
+            _task_key(str(w.get("item") or "")): str(w.get("since") or "")
+            for w in seen[1]
+            if w.get("kind") in ("review", "review_again")
+        }
+        mine = [
+            t
+            for t in agent.task_queue.tasks
+            if t.status == "pending" and not t.subtasks and _task_key(t.description) in owed
+        ]
+        if not mine:
+            return None
+        return min(mine, key=lambda t: owed[_task_key(t.description)] or "9")
 
     async def _place_what_github_waits_for(self, agent: Agent, *, leading: bool = True) -> bool:
         """Place the one step GitHub shows this person owes on an open pull

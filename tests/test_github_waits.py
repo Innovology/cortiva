@@ -369,6 +369,49 @@ async def test_a_review_left_at_the_foot_of_the_list_is_moved_to_the_head(
     assert "o/r#436" in agent.task_queue.tasks[-1].description
 
 
+@pytest.mark.asyncio
+async def test_the_review_that_has_waited_longest_is_taken_next_wherever_it_stands(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Mini-2, 9 Dec 2026: at the head of the list, the home page's review was
+    passed by four newer urgent items and waited eighty minutes."""
+
+    def review(number: int, since: str) -> dict:
+        return {
+            **_AGAIN,
+            "key": f"o/r#{number}:review",
+            "kind": "review",
+            "number": number,
+            "since": since,
+            "item": f"o/r#{number} (amara's: change {number}) waits for your review: review it "
+            "on GitHub and approve it or ask for changes",
+        }
+
+    older, newer = review(509, "2026-12-09T14:59:00Z"), review(515, "2026-12-09T18:22:00Z")
+    checks = {**_AGAIN, "key": "o/r#436:checks", "kind": "checks", "item": "o/r#436 is yours"}
+    f, agent = _rig(tmp_path, monkeypatch, [newer, checks, older])
+    # Nothing read from GitHub yet: her list is taken in its own order.
+    assert f._longest_owed_review(agent) is None
+    agent.task_queue = TaskQueue(
+        tasks=[
+            Task(id="a", description="Dismiss the old review on 480", priority=2),
+            Task(id="b", description=newer["item"], priority=2),
+            Task(id="c", description="Resolve the conflict on 436", priority=2),
+            Task(id="d", description=older["item"]),
+            Task(id="e", description="o/r#436 is yours"),
+        ]
+    )
+    assert await f._github_waiting(agent) is not None
+    taken = f._longest_owed_review(agent)
+    assert taken is not None and "o/r#509" in taken.description
+    # Taken up, the next longest is next; her own repairs are not reviews.
+    taken.status = "in_progress"
+    assert "o/r#515" in f._longest_owed_review(agent).description
+    agent.task_queue.tasks[1].status = "done"
+    assert f._longest_owed_review(agent) is None
+    assert agent.next_task().description == "Dismiss the old review on 480"
+
+
 def test_a_member_of_the_team_asked_to_review_is_asked(monkeypatch):
     def _get(url, token, timeout):
         if url.endswith("/pulls/370"):
