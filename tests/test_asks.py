@@ -823,3 +823,277 @@ def test_a_station_does_not_take_a_yes_someone_waits_on_or_going_on_with_an_ask(
     ):
         # Refused before any station is looked for: these are done by hand, on the real thing.
         assert asyncio.run(fab._run_through_station(agent, Task(id="t", description=said))) is False
+
+
+def test_what_the_setter_tells_the_team_is_so_is_kept_and_stands(tmp_path: Path) -> None:
+    message = {
+        "key": "k1",
+        "at": "2026-12-08T13:04:00+00:00",
+        "to": ["ben"],
+        "subject": "Re: New customer — Harbour Lane Ltd",
+        "words": "That one is a test entry Ben put in.",
+    }
+    put = asks.says_prompt("Olu", message, "Books closed each month")
+    assert '"""\nThat one is a test entry Ben put in.\n"""' in put
+    assert 'under the subject "Re: New customer — Harbour Lane Ltd"' in put
+    assert "what Olu is unsure of is not something Olu says is so" in put
+    assert asks.parse_says("NOTHING") == "" and asks.parse_says("SAYS: none") == ""
+    assert asks.parse_says("- **SAYS:** The entry is a test put in by Ben.") == (
+        "The entry is a test put in by Ben"
+    )
+
+    async def none(prompt: str) -> str:
+        return ""
+
+    async def nothing(prompt: str) -> str:
+        return "NOTHING"
+
+    # No answer at all is not the same as an answer of nothing: it is read again.
+    assert asyncio.run(asks.read_says(none, "Olu", message, {}, "t")) is None
+    assert asyncio.run(asks.read_says(nothing, "Olu", message, {}, "t")) == []
+    assert asks.says_tried(tmp_path, "m-1", "k1") == 1
+    assert asks.says_tried(tmp_path, "m-1", "k1") == 2
+
+    kept = asks.record_read(
+        tmp_path,
+        "m-1",
+        message,
+        [(asks.SAYS, "The Harbour Lane customer is a test entry put in by Ben", 0)],
+        mark="read_says",
+        now=T0,
+    )
+    assert [(a["n"], a["kind"], a["state"]) for a in kept] == [(1, asks.SAYS, asks.STANDS)]
+    record = asks.of(tmp_path, "m-1")
+    # It is not something asked for, answered, stopped or weighed.
+    assert asks.standing(record) == [] and asks.stops(record) == [] and asks.claims(record) == []
+    assert "k1" in record["read_says"] and "read" not in record
+    for brief in (True, False):
+        shown = asks.block(record, "Olu", brief=brief)
+        assert "Olu has told the team these are so. They are so:" in shown
+        assert "whatever the team's own checks and rules say" in shown
+        assert (
+            '1. SAYS (8 Dec, answering "New customer — Harbour Lane Ltd"): The Harbour Lane '
+            "customer is a test entry put in by Ben — in Olu's words: \"That one is a test "
+            'entry Ben put in."'
+        ) in shown
+    # Said again, it is counted, not listed twice.
+    again = {**message, "key": "k2", "at": "2026-12-09T08:00:00+00:00", "words": "As I said."}
+    asks.record_read(tmp_path, "m-1", again, [(asks.SAYS, "the same", 1)], mark="read_says")
+    record = asks.of(tmp_path, "m-1")
+    assert len(asks.said_so(record)) == 1 and len(record["asks"][0]["again"]) == 1
+    assert "SAYS (8 Dec, and again 9 Dec" in asks.block(record, "Olu")
+
+    # The latest is read first, and only what is recent is read again for it.
+    mail = [
+        {"key": "old", "at": "2026-11-01T08:00:00+00:00"},
+        {"key": "k1", "at": "2026-12-08T13:04:00+00:00"},
+        {"key": "k3", "at": "2026-12-05T08:00:00+00:00"},
+        {"key": "k4", "at": "2026-12-09T09:00:00+00:00"},
+    ]
+    now = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
+    assert [m["key"] for m in asks.says_unread(record, mail, now=now)] == ["k4", "k3"]
+
+
+def test_a_session_is_told_what_was_said_and_says_what_it_put_in_as_a_trial(
+    tmp_path: Path,
+) -> None:
+    fab, asked = _fabric(
+        tmp_path,
+        {
+            "That one is a test entry": (
+                "SAYS: The Harbour Lane customer is a test entry put in by Ben"
+            ),
+            "tell the team that something is so": "NOTHING",
+        },
+        {"Drop it": "STOP: sending the owner the weekly summary by email"},
+    )
+    lead, ben = fab.agents["lead"], fab.agents["ben"]
+    mission = ms.load(tmp_path)[0]
+    now = datetime.now(UTC)
+    _mail(tmp_path, "ben", "b1", now.isoformat(), "Re: Weekly summary", "Drop it.....")
+    _mail(
+        tmp_path,
+        "ben",
+        "b2",
+        now.isoformat(),
+        "Re: New customer — Harbour Lane Ltd",
+        "That one is a test entry Ben put in.",
+    )
+    assert asyncio.run(fab._read_asks(lead, mission)) == 0
+    # Read with time to think, apart from what is asked for; once.
+    assert asyncio.run(fab._read_says(lead, mission)) == 1
+    count = len(asked)
+    assert asyncio.run(fab._read_says(lead, mission)) == 0 and len(asked) == count
+    ledger = asks.of(tmp_path, "m-1")
+    assert [(a["kind"], a["state"]) for a in ledger["asks"]] == [
+        (asks.STOP, asks.OPEN),
+        (asks.SAYS, asks.STANDS),
+    ]
+    assert len(ledger["read_says"]) == 2
+
+    # The session that does a member's work has all of it with its orders.
+    orders = fab._mission_orders_for_hands(ben)
+    assert "Mission orders" in orders and "What Olu has said since" in orders
+    assert "Olu has told the team these are so" in orders
+    assert "The Harbour Lane customer is a test entry put in by Ben" in orders
+    assert "1. STOP (" in orders and "is not asked for anything they would need" in orders
+    assert orders.rstrip().endswith("for something come in from outside.")
+    assert "`TRIAL: <the name or reference it will be seen under there>`" in orders
+    # The colleague session that questions the work sees what was said, and is not asked.
+    seen = fab._mission_orders_for_hands(ben, report=False)
+    assert "Olu has told the team these are so" in seen and "TRIAL:" not in seen
+
+    # What a session says it made up is kept, once, and every member is shown it.
+    report = (
+        "Submitted the form and saw the row arrive.\n\n"
+        "TRIAL: James Whitfield, Whitfield Capital Partners\n"
+        "- TRIAL: `order 9912`\n"
+        "TRIAL: none\n"
+    )
+    named = asks.parse_trials(report)
+    assert named == ["James Whitfield, Whitfield Capital Partners", "order 9912"]
+    assert asks.parse_trials("No trial was needed. TRIAL runs are for later.") == []
+    fab._keep_own_trials(ben, named, "Check the form end to end")
+    fab._keep_own_trials(ben, named[:1], "Check the form again")
+    ledger = asks.of(tmp_path, "m-1")
+    assert [(t["what"], t["by"]) for t in ledger["trials"]] == [
+        ("James Whitfield, Whitfield Capital Partners", "ben"),
+        ("order 9912", "ben"),
+    ]
+    shown = fab._asks_block(mission, brief=True)
+    assert "Put into the live system by this team's own hands as trials" in shown
+    assert "nobody counts one or reports one to Olu as if it had" in shown
+    assert "James Whitfield, Whitfield Capital Partners (ben, " in shown
+    assert "James Whitfield" in fab._mission_orders_for_hands(ben)
+    # A team with trials and nothing asked for is still shown them.
+    asks.own_trial(tmp_path, "m-2", "Test Co", "ana")
+    assert "Test Co (ana, " in asks.block(asks.of(tmp_path, "m-2"), "Olu", brief=True)
+    assert asks.for_hands({}, "Olu") == ""
+
+
+def test_what_a_lead_says_can_be_seen_is_weighed_by_a_colleague(tmp_path: Path) -> None:
+    steer = (
+        "READY: NO\nFOCUS: 2\nWHY: Coding is behind.\n"
+        "ASKED: 1 | SEEN | the ledger shows 166 entries this month\n"
+        "SAY: Coding goes on.\n"
+    )
+    answers = {
+        "You steer.": steer,
+        "Weigh it as Olu would": (
+            "SO: NO\nWHY: A count of entries is not the statements Olu asked for.\n"
+            "MISSING: every supplier statement on file\n"
+        ),
+    }
+    fab, asked = _fabric(
+        tmp_path, answers, {"came first": "WANTS: every supplier statement on file first"}
+    )
+    lead = fab.agents["lead"]
+    mission = ms.load(tmp_path)[0]
+    record = _record()
+    record["reviewed_at"] = datetime.now(UTC).isoformat()
+    st.save(tmp_path, {"m-1": record})
+    _mail(
+        tmp_path,
+        "ana",
+        "a1",
+        "2026-11-20T08:00:00+00:00",
+        "Re: Month end",
+        "I would have thought the supplier statements came first.",
+    )
+    assert asyncio.run(fab._read_asks(lead, mission)) == 0
+    asyncio.run(fab._steer_stages(lead, mission))
+    one = asks.ask_of(asks.of(tmp_path, "m-1"), 1)
+    # Her word does not close it: it is a claim like any member's.
+    assert one["state"] == asks.OPEN
+    assert one["claim"]["by"] == "lead" and "166 entries" in one["claim"]["found"]
+
+    asyncio.run(fab._weigh_claims(lead, mission))
+    weighing = next(q for q in asked if "Weigh it as Olu would" in q)
+    assert "Lena now says it is there to be seen" in weighing
+    assert "Weigh this one thing only" in weighing
+    assert "are other work and are not held against Lena here" in weighing
+    one = asks.ask_of(asks.of(tmp_path, "m-1"), 1)
+    # Weighed by someone who is not her, and found not yet there.
+    assert one["state"] == asks.OPEN and "claim" not in one
+    assert one["weighed_no"]["by"] == "ana"
+    shown = asks.block(asks.of(tmp_path, "m-1"), "Olu")
+    assert "nobody is on it; ana weighed it (" in shown
+    assert "A count of entries is not the statements Olu asked for." in shown
+
+
+def test_what_stood_still_in_one_members_hands_goes_to_a_colleagues(tmp_path: Path) -> None:
+    fab, _asked = _fabric(tmp_path, {}, {})
+    mission = ms.load(tmp_path)[0]
+    record = _record()
+    st.add_check(record, 2, "Olu asked for this: buttons on the page. Is it there?", "ana", ask=1)
+    record["reviewed_at"] = datetime.now(UTC).isoformat()
+    st.save(tmp_path, {"m-1": record})
+    asks.record_read(
+        tmp_path,
+        "m-1",
+        {
+            "key": "k1",
+            "at": "2026-11-17T08:00:00+00:00",
+            "to": ["ana"],
+            "subject": "s",
+            "words": "w",
+        },
+        [(asks.WANTS, "buttons on the page that look like buttons", 0)],
+    )
+    ok, _said, _fixes = st.record_found(
+        tmp_path,
+        "m-1",
+        2,
+        2,
+        "ana",
+        order="not-in-order",
+        found="My change is approved by two colleagues and waits on a pass only I could give.",
+        fix="get the change onto the page",
+    )
+    assert ok
+    ana, ben = fab.agents["ana"], fab.agents["ben"]
+    (tmp_path / "ana").mkdir(exist_ok=True)
+
+    def go(count: int) -> None:
+        live = st.of(tmp_path, "m-1")
+        check = st.check_of(live, 2, 2)
+        check.pop("went_on_at", None)
+        st.save(tmp_path, {"m-1": live})
+        for q in (ana.task_queue.tasks, ben.task_queue.tasks, fab.agents["lead"].task_queue.tasks):
+            for t in q:
+                if t.description.startswith(asks.GO_ON_MARK):
+                    t.status = "done"
+                    if q is ana.task_queue.tasks and count:
+                        fab._record_done(ana, t)
+                        count -= 1
+
+    # Twice gone on with and still not there, it is hers again; her text says how a
+    # thing that waits only because it is hers gets through.
+    assert fab._keep_asks_moving(mission, st.of(tmp_path, "m-1")) == 1
+    first = _descriptions(fab, "ana")[-1]
+    assert first.startswith("Go on without the answer 2.2:")
+    assert "If it waits only because it is yours" in first and "keep the passing" in first
+    go(1)
+    assert fab._keep_asks_moving(mission, st.of(tmp_path, "m-1")) == 1
+    go(1)
+    assert fab._keep_asks_moving(mission, st.of(tmp_path, "m-1")) == 1
+    assert not any(d.startswith(asks.GO_ON_MARK) for d in _descriptions(fab, "ben"))
+    go(1)
+    # Three times, and it changes hands: to a colleague who has not had it.
+    assert fab._goes_on(ana, 2, 2, st.check_of(st.of(tmp_path, "m-1"), 2, 2)) == asks.GO_ON_PASS
+    assert fab._keep_asks_moving(mission, st.of(tmp_path, "m-1")) == 1
+    check = st.check_of(st.of(tmp_path, "m-1"), 2, 2)
+    # A member who does the work before the lead, who steers it.
+    assert check["who"] == "ben" and check["passed"][0]["from"] == "ana"
+    handed = _descriptions(fab, "ben")[-1]
+    assert handed.startswith("Go on without the answer 2.2:")
+    assert "It stood still in Ana's hands through 3 goes, and is yours now." in handed
+    assert "waits on a pass only I could give" in handed
+    assert "a yes that Ana cannot give to Ana's own work, Ana can give to yours" in handed
+    # In its new hands the count starts again, and it does not go back to who had it.
+    assert fab._goes_on(ben, 2, 2, check) == 0
+    team = fab._mission_team(mission)
+    assert fab._other_hands(team, check, lead="lead").id == "lead"
+    check["passed"].append({"from": "ben"})
+    check["who"] = "lead"
+    assert fab._other_hands(team, check, lead="lead") is None

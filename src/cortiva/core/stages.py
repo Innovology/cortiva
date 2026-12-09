@@ -538,6 +538,30 @@ def went_on(
         save(agents_dir, records)
 
 
+def pass_on(
+    agents_dir: Path, mission_id: str, n: int, k: int, to: str, *, now: datetime | None = None
+) -> dict[str, Any] | None:
+    """A check that stands for something asked for changes hands: it has
+    stood still in one member's, and a colleague takes it up. Returns the
+    check, with who had it and what they last found kept on it."""
+    records = load(agents_dir)
+    check = check_of(records.get(str(mission_id)) or {}, n, k)
+    if (
+        check is None
+        or not to
+        or check.get("who") == to
+        or check.get("order") in ("in order", "set aside")
+    ):
+        return None
+    stamp = _now(now).isoformat()
+    check.setdefault("passed", []).append(
+        {"from": str(check.get("who") or ""), "at": stamp, "found": _short(check.get("found"), 320)}
+    )
+    check["who"] = to
+    save(agents_dir, records)
+    return check
+
+
 def standing_still(
     record: dict[str, Any], every_h: float, *, now: datetime | None = None
 ) -> list[tuple[int, int, dict[str, Any]]]:

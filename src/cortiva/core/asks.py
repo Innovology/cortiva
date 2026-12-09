@@ -28,6 +28,18 @@ it can be seen or they take it back:
 
 Whether a thing asked for is there to be seen is the setter's to say: a
 message from them asking again opens it again.
+
+Two more things are kept beside what is asked for, because a team that had
+neither told its founder three things in two days that were not so (Mini-2,
+8 and 9 Dec 2026):
+
+- what the setter tells the team is so. "This is a test lead submitted by
+  Amara" asks for nothing and stops nothing; it is a fact, and it stands in
+  front of every member and every session that does a member's work;
+- what the team's own hands put into the live system as a trial. A session
+  that fills a form in as an invented person says so when it reports, and
+  the team keeps it, so that a colleague does not take it for someone come
+  in from outside.
 """
 
 from __future__ import annotations
@@ -36,7 +48,7 @@ import hashlib
 import json
 import re
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -44,11 +56,15 @@ ASKS_FILE = ".mission_asks.json"
 
 WANTS = "wants"
 STOP = "stop"
+# Something the setter tells the team is so. It is not asked for and not
+# answered: it stands, and what the team does and writes goes by it.
+SAYS = "says"
 
 OPEN = "open"
 SEEN = "seen"
 NOT = "not"
 STOPPED = "stopped"
+STANDS = "stands"
 
 # How much of one message is put to the reader, and how many are read in
 # one pass: the reading never holds up the work.
@@ -275,7 +291,107 @@ def parse_same(answer: str, rows: list[dict[str, Any]]) -> int:
     return 0
 
 
+# How far back messages read before the team kept what it is told are read
+# again for that, once; and how many are read in one pass, the latest first.
+# The question is deliberated: answered at once, the model said NOTHING to
+# all twelve of a founder's messages it was tried on, "This is a test lead"
+# among them (Mini-2, 9 Dec 2026).
+SAYS_BACK_DAYS = 14
+SAYS_AT_ONCE = 4
+SAYS_TRIES = 2
+
+
+def says_prompt(issuer: str, message: dict[str, Any], title: str) -> str:
+    """One small question about one message: does it tell the team that
+    something is so?
+
+    A founder answered a brief on a lead with "This is a test lead submitted
+    by Amara". Forty minutes later the lead wrote back that he was "a real,
+    live, qualified lead. He is not a test", because none of the team's own
+    rules for spotting a test matched him, and said it again the next
+    morning. A member's session had typed that lead into the form four days
+    before (Mini-2, 4 to 9 Dec 2026)."""
+    return (
+        f"{issuer} set a team the mission '{title}'. The team wrote to {issuer} under "
+        f'the subject "{message.get("subject")}", and on '
+        f"{_day(str(message.get('at') or ''))} {issuer} answered:\n\n"
+        f'"""\n{str(message.get("words"))[:MAX_WORDS]}\n"""\n\n'
+        "Does this answer tell the team that something is so: a fact the team did not "
+        f'have, or a correction to what the team told {issuer}? "That one was a test", '
+        '"I signed in yesterday without trouble" and "we already have one of those" each '
+        "do. A wish, an instruction, a liking, a thanks, a doubt, or a question that "
+        f"tells the team nothing does not: what {issuer} is unsure of is not something "
+        f"{issuer} says is so.\n"
+        "Answer with one line and nothing else:\n"
+        f"SAYS: <what {issuer} tells the team is so, in under twenty-five words. Say only "
+        'what the answer itself says. The subject is there to name what "this" or "it" '
+        "points at, and nothing else from it goes in>\n"
+        "or\n"
+        "NOTHING"
+    )
+
+
+def parse_says(answer: str) -> str:
+    """What a message tells the team is so; '' when it tells it nothing."""
+    for raw in str(answer or "").splitlines():
+        line = raw.strip().lstrip("-*• ").strip()
+        key, sep, said = line.partition(":")
+        if not sep or key.strip().upper().strip("*") != "SAYS":
+            continue
+        said = " ".join(said.split()).strip("<>* ").rstrip(".")
+        if len(said) >= 8 and not said.upper().startswith(("NONE", "NOTHING", "N/A")):
+            return said[:240]
+    return ""
+
+
+def same_said_prompt(issuer: str, what: str, rows: list[dict[str, Any]]) -> str:
+    """Is this something the setter has already told the team, said again?"""
+    listed = "\n".join(f"{a['n']}. {a.get('what')}" for a in rows)
+    return (
+        f"{issuer} has told a team that these things are so:\n{listed}\n\n"
+        f'Now {issuer} has told it: "{what}"\n\n'
+        "Is that one of the things in the list, said again in other words? It is the same "
+        "only when it is about the same thing and says the same of it.\n"
+        "Answer with one line and nothing else: SAME <its number>, or NEW."
+    )
+
+
+def says_unread(
+    record: dict[str, Any], mail: list[dict[str, Any]], *, now: datetime | None = None
+) -> list[dict[str, Any]]:
+    """Messages not yet read for what they tell the team is so. One read
+    before that was kept is read again for it, if it is recent."""
+    read = record.get("read_says") or {}
+    cutoff = (_now(now) - timedelta(days=SAYS_BACK_DAYS)).isoformat()
+    waiting = [m for m in mail if m["key"] not in read and str(m.get("at") or "") >= cutoff]
+    return sorted(waiting, key=lambda m: str(m.get("at") or ""), reverse=True)
+
+
+def says_tried(agents_dir: Path, mission_id: str, key: str) -> int:
+    """Count a reading that gave no answer. Returns how many there have been."""
+    records = load(agents_dir)
+    tries: dict[str, int] = records.setdefault(str(mission_id), {}).setdefault("says_tries", {})
+    tries[str(key)] = int(tries.get(str(key)) or 0) + 1
+    save(agents_dir, records)
+    return tries[str(key)]
+
+
 Ask = Callable[[str], Awaitable[str]]
+
+
+async def read_says(
+    ask: Ask, issuer: str, message: dict[str, Any], record: dict[str, Any], title: str
+) -> list[tuple[str, str, int]] | None:
+    """Read one message for what it tells the team is so: [(SAYS, what, the
+    number of the thing it says again or 0)], or [] when it tells nothing.
+    None when the reader gave no answer at all."""
+    answer = await ask(says_prompt(issuer, message, title))
+    what = parse_says(answer)
+    if not what:
+        return [] if "NOTHING" in str(answer or "").upper() else None
+    rows = said_so(record)[-20:]
+    same = parse_same(await ask(same_said_prompt(issuer, what, rows)), rows) if rows else 0
+    return [(SAYS, what, same)]
 
 
 async def read(
@@ -302,8 +418,10 @@ def record_read(
     items: list[tuple[str, str, int]],
     *,
     now: datetime | None = None,
+    mark: str = "read",
 ) -> list[dict[str, Any]]:
-    """Keep what one message asked for. Returns what is new or asked again."""
+    """Keep what one message asked for, or told the team is so. Returns what
+    is new or said again. ``mark`` names the reading this was."""
     records = load(agents_dir)
     record = records.setdefault(str(mission_id), {})
     asks: list[dict[str, Any]] = record.setdefault("asks", [])
@@ -334,11 +452,11 @@ def record_read(
             "to": list(message.get("to") or []),
             "subject": str(message.get("subject") or "")[:140],
             "again": [],
-            "state": OPEN,
+            "state": STANDS if kind == SAYS else OPEN,
         }
         asks.append(new)
         moved.append(new)
-    record.setdefault("read", {})[str(message["key"])] = _now(now).isoformat()
+    record.setdefault(mark, {})[str(message["key"])] = _now(now).isoformat()
     if moved:
         record["asked_at"] = _now(now).isoformat()
     save(agents_dir, records)
@@ -370,7 +488,16 @@ def _stands(ask: dict[str, Any], on: dict[int, str] | None = None) -> str:
     if state == STOPPED:
         return f"stopped ({when}): {ask.get('where')}"
     seeing = (on or {}).get(int(ask.get("n") or 0))
-    return seeing or "nobody is on it"
+    if seeing:
+        return seeing
+    # Said to be there, weighed by a colleague, and found not yet so.
+    no = ask.get("weighed_no")
+    if isinstance(no, dict) and no.get("why"):
+        return (
+            f"nobody is on it; {no.get('by')} weighed it ({_day(str(no.get('at') or ''))}) "
+            f"and it is not yet there: {str(no.get('why'))[:160]}"
+        )
+    return "nobody is on it"
 
 
 def stops(record: dict[str, Any]) -> list[dict[str, Any]]:
@@ -381,6 +508,143 @@ def stops(record: dict[str, Any]) -> list[dict[str, Any]]:
         for a in record.get("asks") or []
         if isinstance(a, dict) and a.get("kind") == STOP and a.get("state") in (OPEN, STOPPED)
     ]
+
+
+def said_so(record: dict[str, Any]) -> list[dict[str, Any]]:
+    """What the setter has told the team is so, oldest first."""
+    return [a for a in record.get("asks") or [] if isinstance(a, dict) and a.get("kind") == SAYS]
+
+
+# ----------------------------------------------------------------------
+# What the team's own hands put in as a trial
+# ----------------------------------------------------------------------
+
+TRIALS_SHOWN = 10
+
+
+def trial_ask() -> str:
+    """What every session that does a member's work is asked to say."""
+    return (
+        "If in this session you put anything made up into a live system (a form filled "
+        "in as an invented person or company, a test order, a trial entry), end your "
+        "report with one line for each: `TRIAL: <the name or reference it will be seen "
+        "under there>`. The team keeps these, so that no colleague takes one of its own "
+        "for something come in from outside."
+    )
+
+
+def parse_trials(report: str) -> list[str]:
+    """The made-up things a session says it put into a live system."""
+    out: list[str] = []
+    for raw in str(report or "").splitlines():
+        line = raw.strip().lstrip("-*•> ").strip("`* ")
+        key, sep, said = line.partition(":")
+        if not sep or key.strip().strip("*`").upper() != "TRIAL":
+            continue
+        said = " ".join(said.split()).strip("<>`* ").rstrip(".")
+        if len(said) < 3 or said.upper().startswith(("NONE", "NOTHING", "N/A", "NO ")):
+            continue
+        if all(_norm(said) != _norm(w) for w in out):
+            out.append(said[:160])
+    return out[:8]
+
+
+def trials(record: dict[str, Any]) -> list[dict[str, Any]]:
+    return [t for t in record.get("trials") or [] if isinstance(t, dict) and t.get("what")]
+
+
+def own_trial(
+    agents_dir: Path,
+    mission_id: str,
+    what: str,
+    by: str,
+    *,
+    task: str = "",
+    now: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Keep something a member's hands put into the live system as a trial.
+    Returns it when it is new."""
+    what = " ".join(str(what or "").split())[:160]
+    if len(what) < 3:
+        return None
+    records = load(agents_dir)
+    record = records.setdefault(str(mission_id), {})
+    rows: list[dict[str, Any]] = record.setdefault("trials", [])
+    if any(_norm(str(t.get("what"))) == _norm(what) for t in rows if isinstance(t, dict)):
+        return None
+    new = {"what": what, "by": by, "at": _now(now).isoformat(), "task": str(task or "")[:160]}
+    rows.append(new)
+    del rows[:-60]
+    save(agents_dir, records)
+    return new
+
+
+def _told_lines(record: dict[str, Any], issuer: str, *, brief: bool) -> list[str]:
+    """What the setter has told the team is so, and what the team's own
+    hands put in as trials: the same lines for a member and for the lead."""
+    lines: list[str] = []
+    says = said_so(record)
+    if says:
+        lines.append(
+            f"{issuer} has told the team these are so. They are so: nothing the team "
+            f"does, records or tells {issuer} treats them otherwise, whatever the team's "
+            "own checks and rules say:"
+        )
+        for a in says[-(5 if brief else 10) :]:
+            about = re.sub(r"^\s*((re|fwd?)\s*:\s*)+", "", str(a.get("subject") or ""), flags=re.I)
+            lines.append(
+                f"{a['n']}. SAYS ({_times(a)}"
+                + (f', answering "{about[:90]}"' if about else "")
+                + f"): {a.get('what')} — in {issuer}'s words: "
+                f'"{str(a.get("said"))[: 140 if brief else 240]}"'
+            )
+    own = trials(record)
+    if own:
+        lines.append(
+            "Put into the live system by this team's own hands as trials. They did not "
+            f"come from outside, and nobody counts one or reports one to {issuer} as if "
+            "it had:"
+        )
+        lines.append(
+            "; ".join(
+                f"{t.get('what')} ({t.get('by')}, {_day(str(t.get('at') or ''))})"
+                for t in own[-TRIALS_SHOWN:]
+            )
+        )
+    return lines
+
+
+def for_hands(record: dict[str, Any], issuer: str) -> str:
+    """What a session that does a member's work must know of what the
+    setter has said: what is so, what is stopped, what is the team's own.
+
+    The sessions were handed the mission and its unmet conditions and none
+    of this. One wrote the founder that a lead he had called a test "is not
+    a test"; another, with "a real lead is stored" unmet in front of it,
+    submitted one "with a disguised browser so it would look real", and a
+    colleague's session mailed the founder four times in five minutes about
+    the new qualified lead (Mini-2, 8 and 9 Dec 2026)."""
+    lines = _told_lines(record, issuer, brief=False)
+    halted = stops(record)
+    if halted:
+        lines.append(
+            f"{issuer} has said to stop these. Nothing is done toward them, and "
+            f"{issuer} is not asked for anything they would need:"
+        )
+        # With their own words beside each: a session takes what it is
+        # handed to the letter, and a stop said in the team's words can
+        # read wider than what was said.
+        for a in halted[-10:]:
+            lines.append(
+                f"{a['n']}. STOP ({_times(a)}): {a.get('what')} — in {issuer}'s words: "
+                f'"{str(a.get("said"))[:200]}"'
+            )
+    if not lines:
+        return ""
+    return (
+        f"### What {issuer} has said since — kept by the system from {issuer}'s own "
+        "messages to the team\n" + "\n".join(lines)
+    )
 
 
 def _last(ask: dict[str, Any]) -> str:
@@ -411,7 +675,8 @@ def block(
         key=lambda a: str(a.get("answered_at") or ""),
         reverse=True,
     )
-    if not rows or (brief and not wants and not halted):
+    told_so = _told_lines(record, issuer, brief=brief)
+    if not (rows or told_so) or (brief and not wants and not halted and not told_so):
         return ""
     seeing = on or {}
     # Nobody on it first; then the oftenest asked; then the latest asked.
@@ -447,6 +712,7 @@ def block(
                 f"{a['n']}. STOP ({_times(a)}): {a.get('what')}"
                 + ("" if brief else f' — in {issuer}\'s words: "{str(a.get("said"))[:200]}"')
             )
+    lines.extend(told_so)
     if answered and not brief:
         lines.append("Answered:")
         for a in answered[:5]:
@@ -945,7 +1211,9 @@ def weigh_prompt(issuer: str, ask: dict[str, Any], doer: str, title: str) -> str
         f"trust. What would have to be there for {issuer} to say that this is what they "
         f"asked for? Does what {doer} describes amount to that, or to a part of it? A part "
         "done is not the thing done, and a thing merged or approved is not a thing "
-        f"{issuer} can see.\n"
+        f"{issuer} can see. Weigh this one thing only: where {issuer}'s words ask for "
+        f"other things as well, those are other work and are not held against {doer} "
+        "here.\n"
         "Answer on these lines and nothing else:\n"
         "SO: YES or NO\n"
         "WHY: <one sentence>\n"
@@ -1018,10 +1286,21 @@ GO_ON_MARK = "Go on without the answer"
 # member's hands, is put back in them this often and no oftener: kept
 # moving, not made into a stream of notes that nothing has changed.
 GO_ON_EVERY_H = 3.0
+# Gone on with this many times by one member and still not there, it goes
+# to other hands.
+GO_ON_PASS = 3
 
 
 def go_on_text(
-    ask: dict[str, Any], issuer: str, who: str, what: str, n: int, k: int, mission_id: str
+    ask: dict[str, Any],
+    issuer: str,
+    who: str,
+    what: str,
+    n: int,
+    k: int,
+    mission_id: str,
+    *,
+    passed: tuple[str, int, str] | None = None,
 ) -> str:
     """The task that keeps something asked for moving while a question
     about it is out.
@@ -1029,12 +1308,31 @@ def go_on_text(
     Asked for "thousands more articles", a member counted fifteen, wrote
     fifty-five outlines, sent them to the founder with three paths to
     choose from, and waited. Nothing in what the founder had written needed
-    his choice before an article could be written (Mini-2, 7 Dec 2026)."""
-    waits = (
-        f'You now wait on {who} for: "{what[:240]}".'
-        if who.strip()
-        else "It is not there yet, nobody is waited on for it, and you hold no work on it."
-    )
+    his choice before an article could be written (Mini-2, 7 Dec 2026).
+
+    ``passed`` is (who had it, how many times they went on with it, what
+    they last found) when it comes from a colleague's hands. A member who
+    alone on the team could pass work to the site made the change the
+    founder had asked for three times, and so could not pass it; told to go
+    on eleven times in two days, they found each time that it waited on an
+    approval from outside. A colleague who made the same change would have
+    needed only theirs (Mini-2, 7 to 9 Dec 2026)."""
+    if passed is not None:
+        prev, goes, found = passed
+        waits = (
+            f"It stood still in {prev}'s hands through {goes} goes, and is yours now. "
+            f'{prev} last found: "{found[:320]}" What holds a thing up for the one who '
+            f"made it does not always hold it for a colleague: a yes that {prev} cannot "
+            f"give to {prev}'s own work, {prev} can give to yours. See whether, made or "
+            f"carried by you, it reaches the real thing. Where it does, make it so, and "
+            f"ask {prev} for what is {prev}'s to give."
+        )
+    else:
+        waits = (
+            f'You now wait on {who} for: "{what[:240]}".'
+            if who.strip()
+            else "It is not there yet, nobody is waited on for it, and you hold no work on it."
+        )
     return (
         f"{GO_ON_MARK} {n}.{k}: {issuer} asked for this themselves ({_times(ask)}): "
         f"{ask.get('what')}. {waits} A question back, "
@@ -1042,9 +1340,12 @@ def go_on_text(
         "work. Decide it yourself as you would if no answer ever came, and say which way "
         f"you went and why where {issuer} will see it. Then make the next piece of the "
         "thing itself, not a plan or a proposal for it, and put it on the real thing. An "
-        "answer, when it comes, corrects the course. If nothing at all can be made without "
-        "what you wait for (a secret, money, a signature), say exactly that and what you "
-        "tried. Then record what is there now: `cortiva stage found --mission "
+        "answer, when it comes, corrects the course. If it waits only because it is "
+        "yours, the one who makes a thing not being the one to pass it, give the making "
+        'to a colleague and keep the passing: `--needs "<colleague>: make this again as '
+        'yours, so that I can pass it: <what and where>"`. If nothing at all can be made '
+        "without what you wait for (a secret, money, a signature), say exactly that and "
+        "what you tried. Then record what is there now: `cortiva stage found --mission "
         f"{mission_id} --stage {n} --check {k} --order <in-order|not-in-order> --found "
         '"<what you see>"`. Where your piece needs a teammate\'s hands or yes to reach the '
         'real thing, add `--needs "<who>: <what, and where it is>"`: that makes it their '
