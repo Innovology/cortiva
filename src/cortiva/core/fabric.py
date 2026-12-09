@@ -418,6 +418,11 @@ class Fabric:
 
         for path in sorted(self.agents_dir.iterdir()):
             if path.is_dir() and not path.name.startswith("."):
+                if path.name not in self.agents and self._only_mail_left_for_a_name(path):
+                    logger.info(
+                        "%s holds only files left for that name; nobody here is it", path.name
+                    )
+                    continue
                 if path.name not in self.agents:
                     agent = Agent.from_directory(path)
                     agent.migrate_flat_layout()
@@ -440,6 +445,38 @@ class Fabric:
             self.refresh_org_from_agents()
 
         return discovered
+
+    @staticmethod
+    def _only_mail_left_for_a_name(path: Path) -> bool:
+        """A directory that holds nothing but an inbox is not a person.
+
+        Work sessions left notes for "samantha" and "maren" in directories
+        they made by first name; the people are `cto` and `ceo`. Each
+        directory was registered as an agent, so chat to "samantha" went to
+        the directory and not to her: 37 messages unread in three days, 8
+        more to "maren" (Mini-2, 17-19 November 2026)."""
+        try:
+            names = {p.name for p in path.iterdir() if not p.name.startswith(".")}
+        except OSError:
+            return False
+        return bool(names) and names <= {"inbox", "workspace"}
+
+    def _redeliver_chat_left_for_a_name(self) -> int:
+        """Chat waiting under a name that is not an agent's id goes to the
+        agent who answers to that name."""
+        from cortiva.core import teamchat as _tc
+
+        moved = 0
+        for name in _tc.unread_names(self.agents_dir):
+            if name in self.agents:
+                continue
+            rid = self._chat_resolve(name)
+            if rid is None:
+                continue
+            n = _tc.readdress(self.agents_dir, name, rid)
+            moved += n
+            logger.info("Chat: %d message(s) left for %s delivered to %s", n, name, rid)
+        return moved
 
     def refresh_org_from_agents(self) -> None:
         """Rebuild ``self.org`` from each agent's ``deploy.yaml``.
@@ -989,6 +1026,12 @@ class Fabric:
         floor_ctx = self._factory_context(agent)
         if floor_ctx:
             context = context + "\n\n---\n\n" + floor_ctx
+        known_ctx = self._known_work_context(agent)
+        if known_ctx:
+            context = context + "\n\n---\n\n" + known_ctx
+        stages_ctx = self._stages_context(agent)
+        if stages_ctx:
+            context = context + "\n\n---\n\n" + stages_ctx
 
         # The org head's periodic consultation with the owner — pull the
         # leadership's strategy/roadmap material, put it in front of the
@@ -1586,8 +1629,9 @@ class Fabric:
             result["conscious_call"] = True
             return result
 
-        # Agent decides what to work on next
-        task = agent.next_task()
+        # Agent decides what to work on next: after any look a colleague's
+        # finished work is waiting on.
+        task = self._longest_owed_review(agent) or agent.next_task()
         if task is None:
             # Queue cleared — but "finished the list" is NOT "done for the day".
             # A capable colleague who's cleared their plate looks for the next
@@ -1625,6 +1669,15 @@ class Fabric:
 
     async def _execute_task(self, agent: Agent, task: Task, messages: list[Any]) -> None:
         """Execute a single task via routine or consciousness."""
+        # A check already made and recorded is not made again. A fabric
+        # restarted while a session was still open handed one member the
+        # same check ten minutes after they had recorded it (Mini-2,
+        # 3 Dec 2026).
+        if self._check_already_recorded(agent, task):
+            task.status = "done"
+            task.outcome = "already recorded on the way to the end"
+            logger.info("Stages: %s has already recorded: %s", agent.id, task.description[:60])
+            return
         # Check execution policy before starting
         policy_result = self.policy_manager.check_action(agent.id, task.description)
         if policy_result.denied:
@@ -2177,6 +2230,12 @@ class Fabric:
         floor_ctx = self._factory_context(agent)
         if floor_ctx:
             context = context + "\n\n---\n\n" + floor_ctx
+        known_ctx = self._known_work_context(agent)
+        if known_ctx:
+            context = context + "\n\n---\n\n" + known_ctx
+        stages_ctx = self._stages_context(agent)
+        if stages_ctx:
+            context = context + "\n\n---\n\n" + stages_ctx
 
         # Plugin-contributed per-task context (e.g. Myelin: inhibition
         # checks, outcome forecasts, emotional conditioning, matched
@@ -3752,6 +3811,13 @@ class Fabric:
                 # the colleague no model call.
                 if self._chat_from_mind(agent, msg):
                     self.communication_tracker.record(agent.id, recipient)
+                    if str(msg.get("kind") or "") == "blocked":
+                        # Telling a colleague you are blocked is the same
+                        # moment as telling a manager.
+                        try:
+                            await self._with_another_route(agent, task.description, str(content))
+                        except Exception:
+                            logger.debug("another-route ask failed", exc_info=True)
                     continue
                 if recipient.lower() in local_keys and self.channel:
                     await self.channel.send(
@@ -3803,8 +3869,13 @@ class Fabric:
             logger.warning(
                 f"Agent {agent.id} escalation on '{task.description}': {suffix.escalation}"
             )
+            said = str(suffix.escalation)
             try:
-                self._route_escalation(agent, task.description, str(suffix.escalation))
+                said = await self._with_another_route(agent, task.description, said)
+            except Exception:
+                logger.debug("another-route ask failed for %s", agent.id, exc_info=True)
+            try:
+                self._route_escalation(agent, task.description, said)
             except Exception:
                 logger.exception("Escalation routing failed for %s", agent.id)
 
@@ -4259,6 +4330,15 @@ class Fabric:
             from cortiva.core import measures as _me
 
             prompt += "\n\n" + _me.guide()
+            from cortiva.core import images as _im
+
+            if _im.config():
+                prompt += "\n\n" + _im.guide(by=agent.directory.name)
+            way = self._stages_context(agent)
+            if way:
+                from cortiva.core import stages as _st
+
+                prompt += "\n\n" + way + "\n\n" + _st.guide()
             proving = self._mission_team_guide(agent)
             if proving:
                 prompt += "\n\n" + proving
@@ -4357,6 +4437,50 @@ class Fabric:
         known = await self._know_how_for(agent, task)
         if known:
             ctx = {**ctx, "prompt": ctx["prompt"] + "\n\n" + known}
+        from cortiva.core import watcher as _wa
+
+        # The procedure for this kind of work, with whether it has held.
+        try:
+            proc = await asyncio.wait_for(
+                _wa.match(
+                    agent.directory,
+                    str(task.description),
+                    _task_key(task.description),
+                    self._watcher_ask(agent),
+                ),
+                timeout=30.0,
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("watcher match failed for %s", agent.id, exc_info=True)
+            proc = None
+        if proc is not None:
+            try:
+                earlier = await asyncio.wait_for(
+                    _wa.reported_done(
+                        self._watcher_ask(agent),
+                        proc,
+                        str(task.description),
+                        _task_key(task.description),
+                    ),
+                    timeout=30.0,
+                )
+            except Exception:  # noqa: BLE001
+                earlier = None
+            if earlier is not None:
+                logger.info(
+                    "Watcher: %s is given again what it reported done: %s",
+                    agent.id,
+                    str(earlier.get("desc"))[:80],
+                )
+            shown = _wa.block(proc, _task_key(task.description), earlier=earlier)
+            ctx = {**ctx, "prompt": ctx["prompt"] + "\n\n" + shown}
+            logger.info(
+                "Watcher: %s starts from its procedure for: %s", agent.id, proc["kind"][:80]
+            )
+        # Every step the session takes, as it takes it, for the watcher.
+        trail: list[str] = []
+        # Whose credentials it opened, other than the member's own.
+        borrowed: set[str] = set()
 
         async def _drive(resume: str | None, prompt: str = "") -> tuple[str, str, int, bool]:
             """Run one Slot-A session. Returns (final_text, session_id, tools, is_error)."""
@@ -4375,6 +4499,17 @@ class Fabric:
                         sid = ev.session_id
                     if ev.checkpoint is Checkpoint.TOOL or ev.checkpoint is Checkpoint.DESTRUCTIVE:
                         tools += 1
+                        trail.append(_wa.step_line(ev.tool_name, ev.tool_input))
+                        for other in (
+                            self._others_credentials(agent, ev.tool_name, ev.tool_input) - borrowed
+                        ):
+                            borrowed.add(other)
+                            logger.warning(
+                                "Own name: %s's session read %s's credentials during: %s",
+                                agent.id,
+                                other,
+                                task.description[:120],
+                            )
                         if ev.checkpoint is Checkpoint.DESTRUCTIVE:
                             logger.info(
                                 "Agent %s session: destructive step %s",
@@ -4437,12 +4572,13 @@ class Fabric:
         # producer's blind spots — verify with a different lineage than you
         # produced with.
         critique = await self._slot_b_critique(
-            task.description, final, model, self._mission_orders_for_hands(agent)
+            task.description, final, model, self._mission_orders_for_hands(agent, report=False)
         )
         # The debrief: the same session, still holding everything it did,
         # is asked for how it got there and what went wrong on the way.
         # Asked to do this unprompted at the end of its work, a session
         # almost never did (one note in 39 sessions, Mini-2 2026-11-17).
+        steps_taken = trail[-_wa.MAX_STEPS_SEEN :]
         if self._wants_debrief(tools, sid, ctx["env"]):
             try:
                 await asyncio.wait_for(
@@ -4451,6 +4587,8 @@ class Fabric:
                 )
             except Exception:  # noqa: BLE001
                 logger.debug("debrief failed for %s", agent.id, exc_info=True)
+        from cortiva.core import asks as _asks
+
         return SessionResult(
             agent_id=agent.id,
             task_id=task.id,
@@ -4459,6 +4597,13 @@ class Fabric:
             session_id=sid,
             tools_used=tools,
             critique=critique,
+            # What the session says it put into a live system as a trial
+            # is read from the whole report, not the part that is kept.
+            meta={
+                "trail": steps_taken,
+                "trials": _asks.parse_trials(final),
+                "borrowed": sorted(borrowed),
+            },
         )
 
     async def _slot_b_critique(
@@ -4555,6 +4700,25 @@ class Fabric:
                     )
                 except Exception:
                     logger.debug("memory store failed for reaped session", exc_info=True)
+                self._keep_own_trials(
+                    agent, list((r.meta or {}).get("trials") or []), task.description
+                )
+                try:
+                    self._place_borrowed_name(
+                        agent, list((r.meta or {}).get("borrowed") or []), task.description
+                    )
+                except Exception:
+                    logger.exception("could not show whose name was borrowed by %s", agent.id)
+                self._tell_watcher(
+                    agent,
+                    "did",
+                    task_key=_task_key(task.description),
+                    desc=task.description[:600],
+                    said=task.outcome[:500],
+                    critique=(r.critique or "")[:300],
+                    trail=list((r.meta or {}).get("trail") or []),
+                    notes=self._watch_notes().pop((agent.id, r.task_id), []),
+                )
                 logger.info(
                     "Agent %s dev session done (%d tools): %s%s",
                     agent.id,
@@ -4565,6 +4729,13 @@ class Fabric:
             else:
                 task.status = "exception"
                 task.error = r.error[:200]
+                self._watch_notes().pop((agent.id, r.task_id), None)
+                self._tell_watcher(
+                    agent,
+                    "failed",
+                    task_key=_task_key(task.description),
+                    why=r.error[:200],
+                )
                 if found is not None:
                     agent.task_queue.exceptions.append(task)
                     agent.tasks_escalated_today += 1
@@ -5188,7 +5359,44 @@ class Fabric:
         her directory, her credentials — and stays its builder's. On
         Mini-2, 5-12 November 2026, one agent's station took "Track to
         delivery; mark the commitment delivered" while the other four did
-        the identical step by hand about 350 times."""
+        the identical step by hand about 350 times.
+
+        Another route is not the floor's to take. A station is the route
+        already built; on 20 November two members' "another route" tasks
+        were taken by the station that submits the form, which answered each
+        by submitting it again.
+
+        Nor is a yes a colleague waits on, or going on with something asked
+        for. On 7 December a member's station took "Waits on your yes:
+        approve and merge" four times in two hours, answered each with a
+        list of the open pull requests, and the task was closed each time
+        with nothing approved.
+
+        Nor is a step GitHub shows as owed: whether it has been taken is
+        read from GitHub, and a station's answer is not that. And a run
+        that worked is not yet the task done: what it answered is weighed
+        against the task by whoever's task it is, once for each kind of
+        task, before the task is closed (see ``factory.did_it_prompt``)."""
+        from cortiva.core import asks as _as
+        from cortiva.core import routes as _rt
+        from cortiva.core import stages as _st
+
+        if (task.description or "").startswith(
+            (
+                _rt.MARK,
+                _rt.BOLD_MARK,
+                _rt.LOOK_MARK,
+                _rt.SEE_MARK,
+                "Look behind the number",
+                "Clean what is counted",
+                _st.CHECK_MARK,
+                _st.FIX_MARK,
+                _st.STEER_MARK,
+                _st.YES_MARK,
+                _as.GO_ON_MARK,
+            )
+        ):
+            return False
         author = ""
         try:
             station = _factory.match(
@@ -5206,6 +5414,50 @@ class Fabric:
             return False
         if station is None:
             return False
+        from cortiva.core import missions as _ms
+
+        for m in _ms.for_agent(_ms.load(self.agents_dir), agent.id):
+            if _factory.answers_only_to(
+                station, str(m.get("title") or ""), task.description, strict=bool(author)
+            ):
+                # Mentioning the mission is not asking for the station.
+                logger.info(
+                    "Station %s answers only to the name of the mission; %s has it: %s",
+                    station.name,
+                    agent.id,
+                    task.description[:80],
+                )
+                told: set[str] = getattr(self, "_station_named_told", None) or set()
+                self._station_named_told = told
+                if station.name not in told:
+                    told.add(station.name)
+                    _factory.add_notice(
+                        station.directory.parent.parent,
+                        f"Your station '{station.name}' listens for the name of the mission "
+                        "and no more, so it was offered every task that mentions the mission. "
+                        "It takes none of them now. Give it a phrase for the one thing it does.",
+                    )
+                return False
+        if await self._github_owes(agent, task):
+            logger.info(
+                "Station %s is not given a step GitHub shows as owed; %s has it: %s",
+                station.name,
+                agent.id,
+                task.description[:80],
+            )
+            return False
+        if not author and _factory.already_failed_on(
+            station, agent.directory, task.id, task.description
+        ):
+            # The station has not changed since it failed on this very task:
+            # the task is hers to do, and her floor report says why.
+            logger.info(
+                "Station %s unchanged since it failed on this task; %s has it: %s",
+                station.name,
+                agent.id,
+                task.description[:80],
+            )
+            return False
         run = await _factory.run_station(
             station,
             task_id=task.id,
@@ -5216,6 +5468,26 @@ class Fabric:
             author=author,
         )
         run.author = author
+        missed = ""
+        if (
+            run.ok
+            and not _factory.names_station(station, task.description)
+            and not _factory.proven_on(station, agent.directory, task.description)
+        ):
+            try:
+                missed = await self._station_missed(agent, station, task, run)
+            except asyncio.CancelledError:
+                # Cut short before it was weighed: kept as not shown to have
+                # done the task, so the task is hers and not the station's again.
+                run.ok = False
+                run.error = f"{_factory.MISSED}: the cycle ended before its answer was weighed"
+                _factory.record_run(agent.directory, run)
+                raise
+            if missed:
+                run.ok = False
+                run.error = f"{_factory.MISSED}: {missed}"[:300]
+            else:
+                run.weighed = True
         _factory.record_run(agent.directory, run)
         if author:
             # The builder's ledger too: her floor report shows whose work her
@@ -5281,13 +5553,47 @@ class Fabric:
             author=author or agent.id,
             trace_id=task.id,
         )
-        if author:
-            # Not hers to fix: the task goes back to her own hands, the
-            # failure stays on the builder's floor.
+        if author or missed:
+            # Not hers to fix, or nothing broken: the task goes back to her
+            # own hands, and the failure stays on the builder's floor.
             return False
         task.status = "exception"
         task.error = f"{label} {run.error}"
         return True
+
+    async def _github_owes(self, agent: Agent, task: Task) -> bool:
+        """True when the task is a step GitHub shows this agent owes, as the
+        system placed it."""
+        try:
+            owed = await self._github_waiting(agent) or []
+        except Exception:
+            logger.debug("could not read what GitHub waits for", exc_info=True)
+            return False
+        key = _task_key(task.description)
+        return any(_task_key(str(w.get("item") or "")) == key for w in owed)
+
+    async def _station_missed(
+        self, agent: Agent, station: _factory.Station, task: Task, run: _factory.StationRun
+    ) -> str:
+        """What a task asks for that a station's run did not do, as whoever's
+        task it is says; '' when the run did the task. No answer is not a
+        yes: a task closed with nothing done costs more than one done twice."""
+        from cortiva.core import stages as _st
+
+        try:
+            said = _factory.parse_did_it(
+                await self._ponder_as(
+                    agent,
+                    _factory.did_it_prompt(task.description, station, run.summary),
+                    _st.SYSTEM,
+                )
+            )
+        except Exception:
+            logger.debug("could not weigh what station %s answered", station.name, exc_info=True)
+            said = None
+        if said is None:
+            return "nobody could say that it had"
+        return "" if said[0] else (said[1] or "what the task asks for")
 
     def _team_dirs(self, agent: Agent) -> list[tuple[str, Path]]:
         """Every colleague on this fabric, as (id, directory)."""
@@ -5628,9 +5934,7 @@ class Fabric:
 
     def _schedule_artifact_check(self, agent: Agent, c: Any) -> None:
         """Resolve a 'delivered' artifact off the event loop; no loop → skip."""
-        from cortiva.core.grounding import extract_github_refs
-
-        if not extract_github_refs(str(getattr(c, "artifact", "") or "")):
+        if "://" not in str(getattr(c, "artifact", "") or ""):
             return
         try:
             loop = asyncio.get_running_loop()
@@ -5641,8 +5945,9 @@ class Fabric:
     async def _verify_artifact(
         self, agent: Agent, commitment_id: str, artifact: str, promised_at: str
     ) -> dict[str, Any]:
-        """Test a delivered artifact against GitHub with the claimant's own
-        token and write the verdict onto the commitment. A failed check
+        """Read a delivered artifact (a GitHub link with the claimant's own
+        token, any other address as it stands) and write the verdict onto
+        the commitment. A failed check
         reopens the claim as unproven, with the reason the manager will see."""
         from cortiva.core import commitments as _cm
         from cortiva.core.grounding import agent_github_token, check_artifact
@@ -6355,6 +6660,14 @@ class Fabric:
         inbox = d / "inbox"
         if inbox.is_dir() and any(inbox.glob("*.json")):
             return True  # unread mail
+        if inbox.is_dir():
+            # A note a colleague's session left here as a file, lately.
+            try:
+                fresh = time.time() - self._NOTE_STALE_H * 3600.0
+                if any(p.stat().st_mtime >= fresh for p in inbox.glob("*.md")):
+                    return True
+            except OSError:
+                pass
         read = inbox / "read"
         if read.is_dir():
             try:
@@ -6650,7 +6963,7 @@ class Fabric:
         resp = str(identity.get("responsibilities", "")).strip()
         if resp:
             base.append("## Your Responsibilities\n" + resp[:1500])
-        plan = agent.read_identity("plan").strip()
+        plan = agent.plan_in_view().strip()
         base.append("## Your current checklist\n" + (plan or "(empty)"))
         # The mission stands over the checklist in every ask, in its short
         # form: this is the ask that decides what the agent does next.
@@ -8431,6 +8744,42 @@ class Fabric:
     # A step owed this long goes to the head of the checklist.
     _GITHUB_HEAD_AFTER_S = 3 * 3600.0
 
+    # The steps that land work already finished: a look a colleague's work
+    # waits on, and the landing of one's own once it is approved and green.
+    # Approved by both who had to approve it, the home page the setter had
+    # asked for stood ready to land behind fifteen other things on its
+    # author's list (Mini-2, 9 Dec 2026).
+    _GITHUB_FINISHING = ("review", "review_again", "merge")
+
+    def _longest_owed_review(self, agent: Agent) -> Task | None:
+        """The review GitHub shows this agent owes that has waited longest,
+        or the landing of their own approved change, when it is on their
+        list and not yet taken up. It is their next thing, wherever it
+        stands on the list: finished work waits on it.
+
+        Moved to the head of the list, a review was passed again by each
+        urgent thing that arrived after it. The home page the setter had
+        asked for waited eighty minutes third from the top of the list of
+        the one member whose approval every merge needs, while four newer
+        items were taken before it (Mini-2, 9 Dec 2026). Read from what was
+        last seen on GitHub; nothing is fetched here."""
+        seen = (getattr(self, "_github_seen", None) or {}).get(agent.id)
+        if not seen or agent.task_queue is None:
+            return None
+        owed = {
+            _task_key(str(w.get("item") or "")): str(w.get("since") or "")
+            for w in seen[1]
+            if w.get("kind") in self._GITHUB_FINISHING
+        }
+        mine = [
+            t
+            for t in agent.task_queue.tasks
+            if t.status == "pending" and not t.subtasks and _task_key(t.description) in owed
+        ]
+        if not mine:
+            return None
+        return min(mine, key=lambda t: owed[_task_key(t.description)] or "9")
+
     async def _place_what_github_waits_for(self, agent: Agent, *, leading: bool = True) -> bool:
         """Place the one step GitHub shows this person owes on an open pull
         request: a review, a second look after the author pushed, failing
@@ -8457,7 +8806,36 @@ class Fabric:
                 continue
             key = _task_key(w["item"])
             same = [t for t in agent.task_queue.tasks if _task_key(t.description) == key]
-            if any(t.status in ("pending", "in_progress", "acknowledged") for t in same):
+            hours = _lg.hours_since(str(w.get("since") or "")) or 0.0
+            # A colleague's finished work that waits on this person's look
+            # comes before their own next thing, and so does a step owed
+            # for hours. The one member whose approval every merge needs
+            # had five reviews at the foot of her list for two and a half
+            # hours, behind errands that arrived later, among them the home
+            # page and the week's article the setter had asked for (Mini-2,
+            # 9 Dec 2026).
+            first = (
+                w.get("kind") in self._GITHUB_FINISHING
+                or hours * 3600.0 >= self._GITHUB_HEAD_AFTER_S
+            )
+            listed = [t for t in same if t.status in ("pending", "in_progress", "acknowledged")]
+            if listed:
+                at_foot = all(t.status == "pending" and t.priority < 2 for t in listed)
+                if first and at_foot and now >= mine.get("head:" + w["key"], 0.0):
+                    raised = self._plan_with_arrivals(
+                        agent, f"NOW: {w['item']}", limit=1, why="GitHub waits"
+                    )
+                    if raised is not None:
+                        mine["head:" + w["key"]] = now + self._GITHUB_STRUCK_EVERY_S
+                        agent.update_plan(raised)
+                        self._write_plan(agent)
+                        self._last_plan_ts[agent.id] = time.time()
+                        logger.info(
+                            "GitHub waits on %s: %s was at the foot of the list, moved to the head",
+                            agent.id,
+                            w["key"],
+                        )
+                        return True
                 continue
             mine[w["key"]] = now + self._GITHUB_PLACE_EVERY_S
             if same:
@@ -8466,9 +8844,14 @@ class Fabric:
                 logger.info(
                     "GitHub waits on %s: %s ticked and still owed, reopened", agent.id, w["key"]
                 )
+                self._tell_watcher(
+                    agent,
+                    "back",
+                    task_key=key,
+                    why="it was ticked done and GitHub still shows it owed",
+                )
             else:
-                hours = _lg.hours_since(str(w.get("since") or "")) or 0.0
-                verb = "NOW" if hours * 3600.0 >= self._GITHUB_HEAD_AFTER_S else "ADD"
+                verb = "NOW" if first else "ADD"
                 placed = self._plan_with_arrivals(
                     agent, f"{verb}: {w['item']}", limit=1, why="GitHub waits"
                 )
@@ -8615,6 +8998,8 @@ class Fabric:
         for hours, rid, w in await self._team_waits(reports):
             if hours * 3600.0 < self._GITHUB_CHASE_AFTER_S:
                 break
+            if self.resource_guard.stopped(rid) is not None:
+                continue
             key = f"ask:{rid}:{w['key']}"
             if now < mine.get(key, 0.0):
                 continue
@@ -8937,6 +9322,9 @@ class Fabric:
         except Exception:
             logger.debug("all-hands: recall failed for %s", agent.id, exc_info=True)
         blocks = [
+            self._stages_context(agent),
+            self._team_holds_context(agent),
+            self._standup_finished_context(agent, record, names, convening=convening),
             self._measures_context(agent),
             self._mission_brief(agent),
             self._standing_orders_context(agent),
@@ -8958,13 +9346,81 @@ class Fabric:
         except Exception:
             logger.debug("all-hands: no commitments for %s", agent.id, exc_info=True)
         parts += [b for b in blocks if b]
-        plan = agent.read_identity("plan").strip()
+        plan = agent.plan_in_view().strip()
         if plan:
             parts.append("## Your current checklist\n" + plan[:1500])
         said = _ah.transcript(record, names)
         if said:
             parts.append("## The all-hands so far\n" + said)
         return "\n\n---\n\n".join(parts)
+
+    def _what_is_held(self, agent: Agent) -> str:
+        """What the team holds and does not: the credentials each member has
+        on this machine, as the system reads them, and what the team's own
+        page says of its accounts and accesses."""
+        from cortiva.core import missions as _ms
+        from cortiva.core import routes as _rt
+
+        parts: list[str] = []
+        try:
+            mine, state = self._missions_for(agent)
+            creds = self._team_holds(mine, state)
+            if creds:
+                parts.append(creds.removeprefix("## What the team holds\n"))
+            for m in mine:
+                note, who, when = _ms.have_note(self.agents_dir, m)
+                section = _rt.held(note) if note else ""
+                if section:
+                    parts.append(
+                        f"From the team's own page (as {who} found it, {when}):\n{section}"
+                    )
+                    break
+        except Exception:
+            logger.debug("could not say what the team holds for %s", agent.id, exc_info=True)
+        return "\n\n".join(parts)
+
+    def _team_holds_context(self, agent: Agent) -> str:
+        holds = self._what_is_held(agent)
+        if not holds:
+            return ""
+        return (
+            "## What your team holds today, and what it does not\n"
+            f"{holds}\n\n"
+            "What this does not say your team holds, it does not hold. Nobody here can "
+            "promise what takes something the team does not hold: it can be asked for, of "
+            "whoever holds it."
+        )
+
+    def _standup_finished_context(
+        self, agent: Agent, record: dict[str, Any], names: dict[str, str], *, convening: bool
+    ) -> str:
+        """What the system recorded as finished in the last day: the
+        speaker's own, or everyone's for whoever convenes. Said from memory,
+        what was done grows in the telling."""
+        from datetime import UTC, datetime, timedelta
+
+        try:
+            since = (datetime.now(UTC) - timedelta(hours=24)).isoformat()
+            if not convening:
+                done = self._finished_since(agent.id, since)[-8:]
+                listed = "\n".join(f"- {d}" for d in done) or "- nothing on record"
+                return (
+                    "## What the system recorded you finishing since the last stand-up\n" + listed
+                )
+            lines = []
+            for aid in record.get("floor") or []:
+                done = self._finished_since(str(aid), since)
+                last = "; ".join(f'"{d[:80]}"' for d in done[-3:]) or "nothing on record"
+                lines.append(f"- {names.get(str(aid)) or aid}: {len(done)} finished. Last: {last}")
+            if not lines:
+                return ""
+            return (
+                "## What the system recorded each person finishing since the last stand-up\n"
+                + "\n".join(lines)
+            )
+        except Exception:
+            logger.debug("stand-up: no record of finished work", exc_info=True)
+            return ""
 
     async def _allhands_say(
         self, agent: Agent, context: str, prompt: str, *, quick: bool = False
@@ -9109,10 +9565,14 @@ class Fabric:
         # What leaves the room is each person's own call, placed by the system.
         for aid in [*speakers, head]:
             agent = self.agents[aid]
+            # Answered, not deliberated: pondered, the five answers to this
+            # took most of the twenty-three minutes the close ran to
+            # (Mini-2, 3 Dec 2026).
             reply = await self._allhands_say(
                 agent,
                 await self._allhands_context(agent, record, names, convening=aid == head),
                 _ah.TAKE.format(convener=name(head)),
+                quick=True,
             )
             items = []
             for item in _ah.takes(reply):
@@ -9199,8 +9659,8 @@ class Fabric:
 
         record = _ah.latest(self.agents_dir)
         running = getattr(self, "_allhands_task", None)
-        at = str(_ah.config(self.agents_dir).get("at") or "")
-        head = f"Held daily at {at} UTC." if at else "Not held on a schedule."
+        at = _ah.held_at(self.agents_dir)
+        head = f"Held daily at {at} UTC." if at else "Stopped: not held until a time is set."
         if running is not None and not running.done():
             head += " One is in progress."
         body = _ah.minutes(record, self._allhands_names()) if record else "None held yet."
@@ -9223,6 +9683,7 @@ class Fabric:
         path: str = "",
         drives: str = "",
         better: str = "up",
+        token_file: str = "",
         **_: Any,
     ) -> dict[str, Any]:
         """A work session declares a number its agent is held to."""
@@ -9240,11 +9701,12 @@ class Fabric:
             path=path,
             drives=drives,
             better=better,
+            token_file=token_file,
         )
         if not ok:
             return {"ok": False, "error": said}
         row = next((m for m in _me.load(self.agents_dir) if m["id"] == said), {})
-        value, note = await asyncio.to_thread(_me.read_one, row)
+        value, note = await asyncio.to_thread(_me.read_one, row, None, self.agents_dir)
         logger.info("Numbers: %s declared '%s' (%s)", who[0], said, note or f"reads {value}")
         self._measure_probed_at = 0.0  # read it into the record on the next tick
         return {
@@ -9262,6 +9724,7 @@ class Fabric:
         minimum: float | None = None,
         contains: str = "",
         token_file: str = "",
+        sent_to: str = "",
         mission: str = "",
         **_: Any,
     ) -> dict[str, Any]:
@@ -9284,6 +9747,7 @@ class Fabric:
             minimum=minimum,
             contains=contains,
             token_file=token_file,
+            sent_to=sent_to,
             mission_id=mission,
         )
         if not ok:
@@ -9409,6 +9873,1821 @@ class Fabric:
         text = self._measures_context(agent) if agent is not None else ""
         return {"ok": True, "text": text or "No numbers have been declared."}
 
+    def _kick_picture_collect(self) -> None:
+        """Fetch pictures the team asked for that are now made, write each
+        where it was asked for, and tell the one who asked. A picture may
+        take hours; whoever asked has long since moved on."""
+        from cortiva.core import images as _im
+
+        running = getattr(self, "_picture_task", None)
+        if running is not None and not running.done():
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_picture_at", 0.0) < 60.0:
+            return
+        self._picture_at = now
+        if not _im.waiting():
+            return
+
+        async def _run() -> None:
+            try:
+                finished = await asyncio.to_thread(_im.collect)
+            except Exception:
+                logger.debug("picture collect failed", exc_info=True)
+                return
+            by_dir = {a.directory.name: a for a in self.agents.values()}
+            for f in finished:
+                brief = str(f.get("brief") or "")[:120]
+                logger.info(
+                    "Picture %s for %s: %s (%s)",
+                    "made" if f.get("ok") else "not made",
+                    f.get("by") or "?",
+                    f.get("out"),
+                    brief[:60],
+                )
+                asker = by_dir.get(str(f.get("by") or ""))
+                if asker is None:
+                    continue
+                if f.get("ok"):
+                    text = (
+                        f"The picture you asked for is made and is at {f.get('out')}: "
+                        f'"{brief}". Look at it before you use it.'
+                    )
+                else:
+                    text = (
+                        f"The picture you asked for was not made ({f.get('said')}): "
+                        f'"{brief}". Ask again if it is still wanted.'
+                    )
+                _factory.add_notice(asker.directory, text)
+
+        self._picture_task = asyncio.create_task(_run())
+
+    def _watch_notes(self) -> dict[tuple[str, str], list[dict[str, str]]]:
+        """What sessions in flight have written down about how, by session."""
+        notes: dict[tuple[str, str], list[dict[str, str]]] | None = getattr(
+            self, "_watch_notes_by", None
+        )
+        if notes is None:
+            notes = {}
+            self._watch_notes_by = notes
+        return notes
+
+    def _tell_watcher(self, agent: Agent, kind: str, **fields: Any) -> None:
+        """Tell the member's watcher something happened. Never in the way."""
+        from cortiva.core import watcher as _wa
+
+        directory = getattr(agent, "directory", None)
+        if directory is None:
+            return
+        try:
+            _wa.saw(directory, kind, **fields)
+        except Exception:
+            logger.debug("could not tell the watcher for %s", agent.id, exc_info=True)
+
+    def _watcher_ask(self, agent: Agent) -> Any:
+        """One small question to the watcher's model: its own small model
+        where one is set, else a quick answer from the agent's own."""
+        from cortiva.core import watcher as _wa
+
+        cfg = _wa.config()
+        if cfg:
+            return _wa.http_ask(cfg)
+
+        async def ask(prompt: str) -> str:
+            response = await self.consciousness.think(
+                agent_id=agent.id,
+                context="",
+                prompt=prompt,
+                priority=Priority.LOW,
+                metadata={"call_type": "watcher", "quick": True},
+            )
+            return str(getattr(response, "content", "") or "")
+
+        return ask
+
+    def _known_work_context(self, agent: Agent) -> str:
+        from cortiva.core import watcher as _wa
+
+        try:
+            return _wa.mind_block(agent.directory)
+        except Exception:
+            logger.debug("known-work context failed for %s", agent.id, exc_info=True)
+            return ""
+
+    def _kick_watcher(self) -> None:
+        """Let each member's watcher think about what it has seen: is this
+        a kind of work that comes again, how is it done, did it stay done.
+        Never in the member's way: it runs beside the work, a little at a
+        time."""
+        from cortiva.core import watcher as _wa
+
+        running = getattr(self, "_watcher_task", None)
+        if running is not None and not running.done():
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_watcher_at", 0.0) < 30.0:
+            return
+        self._watcher_at = now
+        agents = list(self.agents.values())
+
+        async def _run() -> None:
+            for agent in agents:
+                changed = False
+                try:
+                    for h in _wa.settle(agent.directory):
+                        changed = True
+                        logger.info("Watcher: %s — stayed done: %s", agent.id, h["kind"][:80])
+                        try:
+                            await self.memory.store(
+                                agent_id=agent.id,
+                                content=f"My way of doing this held: {h['kind']}",
+                                tags=["procedure", "watcher"],
+                                importance=7.5,
+                                metadata={
+                                    "procedure_used": h.get("steps") or h["kind"],
+                                    "task_pattern": h["kind"],
+                                    "outcome": "success",
+                                    "domain": "procedure",
+                                    "source": "watcher",
+                                },
+                            )
+                        except Exception:
+                            logger.debug("watcher memory store failed", exc_info=True)
+                    if not _wa.waiting(agent.directory):
+                        if changed:
+                            _wa.write_markdown(agent.directory)
+                        continue
+                    for h in await _wa.think(agent.directory, self._watcher_ask(agent)):
+                        changed = True
+                        if h["what"] == "new":
+                            logger.info("Watcher: %s — a new procedure: %s", agent.id, h["kind"])
+                        elif h["what"] == "again":
+                            logger.info("Watcher: %s — done again: %s", agent.id, h["kind"][:80])
+                        elif h["what"] == "back":
+                            logger.info(
+                                "Watcher: %s — came back: %s (%s)",
+                                agent.id,
+                                h["kind"][:80],
+                                str(h.get("why"))[:160],
+                            )
+                        else:
+                            logger.info("Watcher: %s — a one-off: %s", agent.id, h["kind"][:80])
+                    if changed:
+                        _wa.write_markdown(agent.directory)
+                    self._watcher_failed = 0
+                except Exception as exc:  # noqa: BLE001
+                    # Left unread, so it is thought about again next time.
+                    failed = self.__dict__.get("_watcher_failed", 0) + 1
+                    self._watcher_failed = failed
+                    if failed <= _wa.RESTART_AFTER or failed % 50 == 0:
+                        logger.warning(
+                            "Watcher: could not think for %s (%d running): %s",
+                            agent.id,
+                            failed,
+                            exc,
+                        )
+            if self.__dict__.get("_watcher_failed", 0) >= _wa.RESTART_AFTER:
+                await self._restart_small_model()
+
+        self._watcher_task = asyncio.create_task(_run())
+
+    async def _restart_small_model(self) -> bool:
+        """Bring the small model's server back when it has stopped
+        answering: the command written beside its address, run at most
+        once in a while. True when it was run."""
+        import subprocess
+
+        from cortiva.core import watcher as _wa
+
+        cmd = _wa.restart_command() if _wa.config() else []
+        now = time.monotonic()
+        if not cmd or now - self.__dict__.get("_watcher_restarted_at", -1e9) < _wa.RESTART_EVERY_S:
+            return False
+        self._watcher_restarted_at = now
+        failed = self.__dict__.get("_watcher_failed", 0)
+        try:
+            done = await asyncio.to_thread(
+                subprocess.run, cmd, capture_output=True, timeout=60, check=False
+            )
+            logger.warning(
+                "Watcher: the small model had not answered %d times running; ran its "
+                "restart (%s), which ended %s",
+                failed,
+                " ".join(cmd)[:120],
+                done.returncode,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Watcher: could not restart the small model: %s", exc)
+            return False
+        self._watcher_failed = 0
+        return True
+
+    # ------------------------------------------------------------------
+    # The way to a mission's end (see cortiva.core.stages)
+    # ------------------------------------------------------------------
+
+    _STAGES_TRY_EVERY_S = 6 * 3600.0
+    # Checks a member holds at once: enough to keep going, not a pile.
+    _CHECKS_AT_ONCE = 2
+
+    def _mission_lead(self, mission: dict[str, Any]) -> Agent | None:
+        """Whoever leads a mission: the member it names as owner, otherwise
+        the head of the organisation when they are on its team."""
+        for aid in (str(t).lower() for t in mission.get("team") or []):
+            agent = self.agents.get(aid)
+            if agent is not None and self._owns_mission_register(agent, mission):
+                return agent
+        return None
+
+    def _mission_team(self, mission: dict[str, Any]) -> list[tuple[str, str, str]]:
+        """(id, first name, role) for each member of a mission's team here."""
+        try:
+            cards = {str(c.get("id") or "").lower(): c for c in self._load_directory_cards()}
+        except Exception:
+            cards = {}
+        out: list[tuple[str, str, str]] = []
+        for aid in (str(t).lower() for t in mission.get("team") or []):
+            if aid not in self.agents:
+                continue
+            card = cards.get(aid) or {}
+            name = str(card.get("first") or card.get("name") or "").strip()
+            out.append((aid, name, str(card.get("role") or "").strip()))
+        return out
+
+    @staticmethod
+    def _member_named(said: str, team: list[tuple[str, str, str]]) -> str:
+        """A member's id from how a lead wrote them: id, name or role."""
+        want = " ".join(str(said or "").lower().replace("*", " ").split()).strip(" .,:;")
+        if not want:
+            return ""
+        for aid, name, _role in team:
+            first = (name.lower().split() or [""])[0]
+            if want == aid or (first and (want == first or want.startswith(first + " "))):
+                return aid
+        for aid, name, role in team:
+            if want in (name.lower(), role.lower()):
+                return aid
+        return ""
+
+    def _give_work(self, agent: Agent, text: str, *, behind: tuple[str, ...] = ()) -> bool:
+        """Put a piece of work at the head of a member's queue, once. With
+        ``behind``, it goes after the open work that starts with those
+        words: a fault is put right once the looking is done."""
+        import uuid
+
+        if agent.task_queue is None:
+            agent.task_queue = TaskQueue(tasks=[])
+        queue = agent.task_queue.tasks
+        open_now = ("pending", "in_progress")
+        if any((t.description or "") == text and t.status in open_now for t in queue):
+            return False
+        at = 0
+        if behind:
+            for i, t in enumerate(queue):
+                if t.status in open_now and (t.description or "").startswith(behind):
+                    at = i + 1
+        top = max((t.priority for t in queue), default=1)
+        queue.insert(at, Task(id=uuid.uuid4().hex[:12], description=text, priority=top))
+        return True
+
+    async def _ponder_as(
+        self, agent: Agent, prompt: str, system: str, *, quick: bool = False
+    ) -> str:
+        """One question an agent is given time to think about. ``quick`` is
+        for a question that is answered, not deliberated."""
+        self._meter_model_call(agent, "stages")
+        response = await self.consciousness.think(
+            agent_id=agent.id,
+            context=system,
+            prompt=prompt,
+            priority=Priority.HIGH,
+            max_tokens=8000,
+            metadata={"call_type": "stages", "quick": True}
+            if quick
+            else {"call_type": "stages", "ponder": True},
+        )
+        return str(response.content or "")
+
+    def _stages_record_for(self, agent: Agent) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """(mission, the way laid out for it) for the first of this agent's
+        missions that has one."""
+        from cortiva.core import stages as _st
+
+        mine, _state = self._missions_for(agent)
+        if not mine:
+            return None
+        records = _st.load(self.agents_dir)
+        for m in mine:
+            record = records.get(str(m["mission_id"]))
+            if record is not None:
+                return m, record
+        return None
+
+    def _stages_context(self, agent: Agent, *, full: bool = False) -> str:
+        from cortiva.core import stages as _st
+
+        try:
+            got = self._stages_record_for(agent)
+            return _st.context_block(got[1], agent.id, full=full) if got else ""
+        except Exception:
+            logger.debug("stages context failed for %s", agent.id, exc_info=True)
+            return ""
+
+    def _kept_for_later(self, agent: Agent, idea: str) -> bool:
+        from cortiva.core import stages as _st
+
+        try:
+            got = self._stages_record_for(agent)
+            if got is None:
+                return False
+            return _st.keep_for_later(self.agents_dir, str(got[0]["mission_id"]), idea)
+        except Exception:
+            logger.debug("could not keep an idea for later", exc_info=True)
+            return False
+
+    def _check_already_recorded(self, agent: Agent, task: Task) -> bool:
+        """Whether a task is a check that has been made and recorded since
+        it was given, and has not been asked for again."""
+        import re as _re
+
+        from cortiva.core import stages as _st
+
+        desc = task.description or ""
+        if not desc.startswith(_st.CHECK_MARK):
+            return False
+        m = _re.match(rf"{_re.escape(_st.CHECK_MARK)} (\d+)\.(\d+):", desc)
+        if m is None:
+            return False
+        try:
+            got = self._stages_record_for(agent)
+        except Exception:
+            logger.debug("could not read the way to the end for %s", agent.id, exc_info=True)
+            return False
+        if got is None:
+            return False
+        check = _st.check_of(got[1], int(m.group(1)), int(m.group(2)))
+        return bool(check and check.get("order") and not check.get("again"))
+
+    def _lead_name(self, lead: Agent, team: list[tuple[str, str, str]]) -> str:
+        return next((name for aid, name, _ in team if aid == lead.id and name), lead.id)
+
+    def _place_checks(self, mission: dict[str, Any], record: dict[str, Any]) -> int:
+        """Give members the checks that are theirs and not yet made, a
+        couple at a time. Run again and again: a check that fell out of a
+        queue unrecorded is given again."""
+        from cortiva.core import stages as _st
+
+        team = self._mission_team(mission)
+        lead = self.agents.get(str(record.get("lead") or ""))
+        lead_name = self._lead_name(lead, team) if lead is not None else ""
+        placed = 0
+        holding: dict[str, int] = {}
+        for st in record.get("stages") or []:
+            for c in st.get("checks") or []:
+                who = str(c.get("who") or "")
+                agent = self.agents.get(who)
+                if c.get("order") or agent is None:
+                    continue
+                queue = agent.task_queue.tasks if agent.task_queue else []
+                if who not in holding:
+                    holding[who] = sum(
+                        1
+                        for t in queue
+                        if (t.description or "").startswith(_st.CHECK_MARK)
+                        and t.status in ("pending", "in_progress")
+                    )
+                text = _st.check_text(record, int(st["n"]), int(c["k"]), lead_name)
+                # Known by its number, not its wording: the wording of a
+                # check already held may be an earlier one.
+                held = f"{_st.CHECK_MARK} {st['n']}.{c['k']}:"
+                if any(
+                    (t.description or "").startswith(held)
+                    and t.status in ("pending", "in_progress")
+                    for t in queue
+                ):
+                    continue
+                if holding[who] >= self._CHECKS_AT_ONCE:
+                    continue
+                # In the order of the stages, each behind the one before.
+                if self._give_work(agent, text, behind=(_st.CHECK_MARK,)):
+                    holding[who] += 1
+                    placed += 1
+                    logger.info(
+                        "Stages: %s is to check %s.%s (%s): %s",
+                        who,
+                        st["n"],
+                        c["k"],
+                        str(st.get("name"))[:50],
+                        str(c.get("check"))[:120],
+                    )
+        return placed
+
+    def _kick_stages(self) -> None:
+        """Have each mission's lead lay out the way to its end, keep the
+        team's checks of it moving, and have the lead steer from what the
+        team found. The asks are pondered, minutes each; the heartbeat
+        never waits for them."""
+        from cortiva.core import asks as _as
+        from cortiva.core import missions as _ms
+        from cortiva.core import stages as _st
+
+        running = getattr(self, "_stages_task", None)
+        if running is not None and not running.done():
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_stages_at", 0.0) < 300.0:
+            return
+        self._stages_at = now
+        if not (self.agents_dir / _ms.MISSIONS_FILE).exists():
+            return
+
+        async def _run() -> None:
+            try:
+                missions = _ms.load(self.agents_dir)
+                state = _ms.load_state(self.agents_dir)
+            except Exception:
+                logger.debug("could not load missions for stages", exc_info=True)
+                return
+            tried: dict[str, float] = self.__dict__.setdefault("_stages_tried", {})
+            for m in missions:
+                mid = str(m["mission_id"])
+                if (state.get(mid) or {}).get("complete"):
+                    continue
+                lead = self._mission_lead(m)
+                if lead is None:
+                    continue
+                try:
+                    record = _st.of(self.agents_dir, mid)
+                    if record is None:
+                        if time.time() - tried.get(mid, 0.0) < self._STAGES_TRY_EVERY_S:
+                            continue
+                        tried[mid] = time.time()
+                        await self._lay_out_stages(lead, m)
+                        continue
+                    # What whoever set the mission has written is read
+                    # first; the lead steers once all of it has been.
+                    try:
+                        unread = await self._read_asks(lead, m)
+                    except Exception:
+                        logger.exception("could not read what was asked for %s", mid)
+                        unread = 0
+                    # What they have since said is settled is closed on
+                    # their word, before anyone is given it.
+                    if not unread:
+                        try:
+                            await self._settle_asks(lead, m)
+                        except Exception:
+                            logger.exception("could not settle what was asked for on %s", mid)
+                    # What they said to stop is taken off the way as soon
+                    # as it has been read, not at the next steer.
+                    if not unread:
+                        try:
+                            await self._apply_stops(lead, m)
+                        except Exception:
+                            logger.exception("could not apply what was stopped on %s", mid)
+                        record = _st.of(self.agents_dir, mid) or record
+                    try:
+                        self._place_who_is_stopped(lead, m)
+                    except Exception:
+                        logger.exception("could not show who is stopped on %s", mid)
+                    try:
+                        await self._weigh_claims(lead, m)
+                    except Exception:
+                        logger.exception("could not weigh what was said to be there on %s", mid)
+                    record = _st.of(self.agents_dir, mid) or record
+                    asked_at = str(_as.of(self.agents_dir, mid).get("asked_at") or "")
+                    if not unread and _st.review_due(record, asked_at=asked_at):
+                        await self._steer_stages(lead, m)
+                        record = _st.of(self.agents_dir, mid) or record
+                    self._place_checks(m, record)
+                    try:
+                        await self._hand_on_what_stands_still(lead, m)
+                    except Exception:
+                        logger.exception("could not hand on what stands still on %s", mid)
+                    self._keep_asks_moving(m, _st.of(self.agents_dir, mid) or record)
+                    # What they have told the team is so, a few messages a
+                    # pass, last: each is deliberated, and nothing waits on
+                    # it. What is kept brings the lead back to steer.
+                    try:
+                        await self._read_says(lead, m)
+                    except Exception:
+                        logger.exception("could not read what was told on %s", mid)
+                except Exception:
+                    logger.exception("stages failed for mission %s", mid)
+
+        try:
+            self._stages_task = asyncio.get_running_loop().create_task(_run())
+        except RuntimeError:
+            logger.debug("no running loop for stages", exc_info=True)
+
+    def _mission_setter(self, mission: dict[str, Any]) -> tuple[str, set[str]]:
+        """(name, addresses) of whoever set a mission: the address written
+        on it, otherwise the people this node knows as its founders."""
+        from cortiva.core import missions as _ms
+
+        by = mission.get("issued_by")
+        named = str(by.get("address") or "") if isinstance(by, dict) else ""
+        addresses = {named.strip().lower()} if "@" in named else set()
+        if not addresses:
+            for c in self._email_meta().get("contacts") or []:
+                m = re.search(r"[\w.+-]+@[\w.-]+", str(c.get("address") or ""))
+                if m:
+                    addresses.add(m.group(0).lower())
+        return _ms.issuer(mission), addresses
+
+    def _asks_block(self, mission: dict[str, Any], *, brief: bool = False) -> str:
+        """What whoever set a mission has asked for since, with who is
+        seeing to each. '' when they have asked for nothing."""
+        from cortiva.core import asks as _as
+        from cortiva.core import stages as _st
+
+        try:
+            mid = str(mission["mission_id"])
+            record = _as.of(self.agents_dir, mid)
+            if not (record.get("asks") or record.get("trials")):
+                return ""
+            way = _st.of(self.agents_dir, mid) or {}
+            return _as.block(
+                record, self._mission_setter(mission)[0], on=_st.ask_checks(way), brief=brief
+            )
+        except Exception:
+            logger.debug("could not say what was asked for", exc_info=True)
+            return ""
+
+    def _asks_reader(self, lead: Agent) -> Any:
+        """One small question about one message, answered by the lead's own
+        model without deliberating. A smaller model made a thing to stop
+        out of most messages and read some backwards (Mini-2, 7 Dec 2026)."""
+
+        async def ask(prompt: str) -> str:
+            self._meter_model_call(lead, "asks")
+            response = await self.consciousness.think(
+                agent_id=lead.id,
+                context="",
+                prompt=prompt,
+                priority=Priority.LOW,
+                max_tokens=400,
+                metadata={"call_type": "asks", "quick": True},
+            )
+            return str(getattr(response, "content", "") or "")
+
+        return ask
+
+    async def _read_asks(self, lead: Agent, mission: dict[str, Any]) -> int:
+        """Read what whoever set the mission has written to its team and
+        nobody has yet read for what it asks: a few messages a pass.
+        Returns how many are still to be read and can be: when the reader
+        does not answer, the lead steers on what has been read, and the
+        rest is read when it does."""
+        from cortiva.core import asks as _as
+
+        mid = str(mission["mission_id"])
+        issuer, addresses = self._mission_setter(mission)
+        team = [aid for aid, _, _ in self._mission_team(mission)]
+        mail = _as.messages(
+            self.agents_dir, team, addresses, since=str(mission.get("issued_at") or "")
+        )
+        waiting = _as.unread(_as.of(self.agents_dir, mid), mail)
+        if not waiting:
+            return 0
+        ask = self._asks_reader(lead)
+        title = str(mission.get("title") or "")
+        for message in waiting[: _as.READ_AT_ONCE]:
+            try:
+                items = await _as.read(ask, issuer, message, _as.of(self.agents_dir, mid), title)
+            except Exception:
+                # The reader is not answering: the message stays unread,
+                # and nothing waits on it.
+                logger.warning(
+                    "Asked: could not read what %s wrote on %s",
+                    issuer,
+                    str(message.get("at"))[:16],
+                    exc_info=True,
+                )
+                return 0
+            for a in _as.record_read(self.agents_dir, mid, message, items):
+                times = 1 + len(a.get("again") or [])
+                logger.info(
+                    "Asked: %s %s%s (wrote to %s, %s): %s",
+                    issuer,
+                    "wants" if a.get("kind") == _as.WANTS else "wants stopped",
+                    f", asked {times} times now" if times > 1 else "",
+                    ", ".join(message.get("to") or []),
+                    str(message.get("at"))[:16],
+                    str(a.get("what"))[:200],
+                )
+        return len(_as.unread(_as.of(self.agents_dir, mid), mail))
+
+    async def _read_says(self, lead: Agent, mission: dict[str, Any]) -> int:
+        """Read what whoever set the mission has written for what it tells
+        the team is so: the latest first, a few a pass, each deliberated.
+        Returns how many things were kept."""
+        from cortiva.core import asks as _as
+        from cortiva.core import stages as _st
+
+        mid = str(mission["mission_id"])
+        issuer, addresses = self._mission_setter(mission)
+        team = [aid for aid, _, _ in self._mission_team(mission)]
+        mail = _as.messages(
+            self.agents_dir, team, addresses, since=str(mission.get("issued_at") or "")
+        )
+        for _ in range(_as.unfold_said(self.agents_dir, mid, mail)):
+            logger.info(
+                "Asked: something %s told the team under another subject was kept as a "
+                "thing said twice; it is kept in its own right now",
+                issuer,
+            )
+        waiting = _as.says_unread(_as.of(self.agents_dir, mid), mail)
+        if not waiting:
+            return 0
+        title = str(mission.get("title") or "")
+
+        async def ask(prompt: str) -> str:
+            return await self._ponder_as(lead, prompt, _st.SYSTEM)
+
+        kept = 0
+        for message in waiting[: _as.SAYS_AT_ONCE]:
+            try:
+                items = await _as.read_says(
+                    ask, issuer, message, _as.of(self.agents_dir, mid), title
+                )
+            except Exception:
+                logger.warning(
+                    "Asked: could not read what %s told the team on %s",
+                    issuer,
+                    str(message.get("at"))[:16],
+                    exc_info=True,
+                )
+                return kept
+            if items is None:
+                # No answer: read again next pass, a couple of times at most.
+                if _as.says_tried(self.agents_dir, mid, str(message["key"])) < _as.SAYS_TRIES:
+                    continue
+                items = []
+            for a in _as.record_read(self.agents_dir, mid, message, items, mark="read_says"):
+                kept += 1
+                logger.info(
+                    "Asked: %s tells the team%s (wrote to %s, %s): %s",
+                    issuer,
+                    ", again" if a.get("again") else "",
+                    ", ".join(message.get("to") or []),
+                    str(message.get("at"))[:16],
+                    str(a.get("what"))[:200],
+                )
+        return kept
+
+    def _amendable_conditions(self, mission: dict[str, Any]) -> list[tuple[str, str]]:
+        """(id, wording) of the conditions a mission's lead may word again:
+        those her team proves or its setter confirms, and that are not yet
+        met."""
+        from cortiva.core import missions as _ms
+
+        seen = (_ms.load_state(self.agents_dir).get(str(mission["mission_id"])) or {}).get(
+            "conditions"
+        ) or {}
+        out: list[tuple[str, str]] = []
+        for cond in mission.get("end_state") or []:
+            kind = str((cond.get("check") or {}).get("type") or "http")
+            if kind in ("team", "owner") and not (seen.get(str(cond["id"])) or {}).get("met"):
+                out.append((str(cond["id"]), str(cond.get("describe") or "")))
+        return out
+
+    async def _settle_asks(self, lead: Agent, mission: dict[str, Any]) -> None:
+        """Hold each thing still asked for against what whoever set the
+        mission has written since. Where they have said it is done, or no
+        longer wanted, it is closed on their word and its check gets no
+        more work. A few asks a pass.
+
+        The question is put twice, and an ask is closed only when the same
+        message is named both times. Trialled on a founder's real messages
+        (Mini-2, 7 Dec 2026), two asks he had settled were settled by the
+        same message every time; two he had not were "settled" by a
+        different message each run, or in one run and not the other."""
+        from cortiva.core import asks as _as
+        from cortiva.core import stages as _st
+
+        mid = str(mission["mission_id"])
+        ledger = _as.of(self.agents_dir, mid)
+        if not ledger.get("asks"):
+            return
+        issuer, addresses = self._mission_setter(mission)
+        team = [aid for aid, _, _ in self._mission_team(mission)]
+        mail = _as.messages(
+            self.agents_dir, team, addresses, since=str(mission.get("issued_at") or "")
+        )
+        title = str(mission.get("title") or "")
+        for ask, later in _as.unsettled(ledger, mail)[: _as.SETTLE_AT_ONCE]:
+            prompt = _as.settle_prompt(issuer, ask, later, title)
+            by = _as.parse_settle(await self._ponder_as(lead, prompt, _st.SYSTEM), len(later))
+            if by:
+                again = _as.parse_settle(
+                    await self._ponder_as(lead, prompt, _st.SYSTEM), len(later)
+                )
+                if again != by:
+                    logger.info(
+                        "Asked: whether what %s asked for (%s) is settled was not said the "
+                        "same way twice; it stands",
+                        issuer,
+                        str(ask.get("what"))[:120],
+                    )
+                    by = 0
+            done = _as.settled(self.agents_dir, mid, int(ask["n"]), later, by, issuer)
+            if not by or done is None:
+                continue
+            record = _st.of(self.agents_dir, mid) or {}
+            pairs = [
+                (int(st["n"]), int(c["k"]))
+                for st in record.get("stages") or []
+                for c in st.get("checks") or []
+                if int(c.get("ask") or 0) == int(ask["n"])
+            ]
+            _st.set_aside(self.agents_dir, mid, pairs, str(done.get("where"))[:200])
+            logger.info(
+                "Asked: what %s asked for (%s) is settled on their own word: %s",
+                issuer,
+                str(ask.get("what"))[:120],
+                str(done.get("where"))[:260],
+            )
+
+    def _keep_asks_moving(self, mission: dict[str, Any], record: dict[str, Any]) -> int:
+        """Something whoever set the mission asked for never sits with
+        nobody working on it. Where its check is not in order and its
+        member holds no open work on it, going on is put in their hands,
+        every few hours at most. Returns how many were."""
+        from cortiva.core import asks as _as
+        from cortiva.core import stages as _st
+
+        mid = str(mission["mission_id"])
+        ledger = _as.of(self.agents_dir, mid)
+        if not ledger.get("asks"):
+            return 0
+        issuer = self._mission_setter(mission)[0]
+        team = self._mission_team(mission)
+        marks = (_st.CHECK_MARK, _st.FIX_MARK, _as.GO_ON_MARK)
+        given = 0
+        for n, k, check in _st.standing_still(record, _as.GO_ON_EVERY_H):
+            member = self.agents.get(str(check.get("who") or ""))
+            ask = _as.ask_of(ledger, int(check["ask"]))
+            if member is None or ask is None or ask.get("state") != _as.OPEN or ask.get("claim"):
+                continue
+            queue = member.task_queue.tasks if member.task_queue else []
+            if any(
+                t.status in ("pending", "in_progress")
+                and any((t.description or "").startswith(f"{mark} {n}.{k}:") for mark in marks)
+                for t in queue
+            ):
+                continue
+            # The last thing waited on from outside the team, if anything is.
+            outside = [
+                need
+                for need in check.get("needs") or []
+                if isinstance(need, dict) and not self._member_named(str(need.get("who")), team)
+            ]
+            who = str(outside[-1].get("who")) if outside else ""
+            what = str(outside[-1].get("what")) if outside else ""
+            if self._give_work(
+                member,
+                _as.go_on_text(ask, issuer, who, what, n, k, mid),
+                behind=(_st.CHECK_MARK,),
+            ):
+                _st.went_on(self.agents_dir, mid, n, k)
+                given += 1
+                logger.info(
+                    "Asked: what %s asked for (%s) stood still at %s.%s; going on with it "
+                    "is %s's work",
+                    issuer,
+                    str(ask.get("what"))[:120],
+                    n,
+                    k,
+                    member.id,
+                )
+        return given
+
+    async def _hand_on_what_stands_still(self, lead: Agent, mission: dict[str, Any]) -> int:
+        """Something asked for that one member has gone on with several
+        times and that is where it was goes to a colleague who has not had
+        it, with what was found. Whether it is where it was is the lead's to
+        say, from what each go found: asked once for each new finding.
+        Returns how many changed hands."""
+        from cortiva.core import asks as _as
+        from cortiva.core import stages as _st
+
+        mid = str(mission["mission_id"])
+        ledger = _as.of(self.agents_dir, mid)
+        record = _st.of(self.agents_dir, mid)
+        if not ledger.get("asks") or record is None:
+            return 0
+        issuer = self._mission_setter(mission)[0]
+        team = self._mission_team(mission)
+        title = str(mission.get("title") or "")
+        moved = 0
+        standing = _st.standing_still(record, 0.0)
+        holds: dict[str, int] = {}
+        for _n, _k, c in standing:
+            holds[str(c.get("who") or "")] = holds.get(str(c.get("who") or ""), 0) + 1
+        for n, k, check in standing:
+            member = self.agents.get(str(check.get("who") or ""))
+            ask = _as.ask_of(ledger, int(check["ask"]))
+            if member is None or ask is None or ask.get("state") != _as.OPEN or ask.get("claim"):
+                continue
+            goes = self._goes_on(member, n, k, check)
+            if goes < _as.GO_ON_PASS:
+                continue
+            # The latest word on it is a colleague's weighing of what the
+            # member put there: something was made, and the member's
+            # answer to the weighing comes first.
+            if str(check.get("by") or member.id) != member.id:
+                continue
+            other = self._other_hands(team, check, lead=lead.id, holds=holds)
+            if other is None or _st.still_asked(self.agents_dir, mid, n, k, mark=True):
+                continue
+            name = next((nm for aid, nm, _ in team if aid == member.id and nm), member.id)
+            found = str(check.get("found") or "")
+            prompt = _as.still_prompt(
+                issuer, ask, name, goes, found, list(check.get("gone") or []), title
+            )
+            # Put twice, and it changes hands only when it is said to be
+            # where it was both times: tried on a team's real asks, the
+            # one that truly stood still was named so each time, and one
+            # that had not was named so once in two (Mini-2, 9 Dec 2026).
+            still = _as.parse_still(await self._ponder_as(lead, prompt, _st.SYSTEM))
+            if still:
+                still = _as.parse_still(await self._ponder_as(lead, prompt, _st.SYSTEM))
+            what = str(ask.get("what"))[:120]
+            if not still:
+                logger.info(
+                    "Asked: what %s asked for (%s) has been gone on with %d times by %s at "
+                    "%s.%s; %s %s, and it stays",
+                    issuer,
+                    what,
+                    goes,
+                    member.id,
+                    n,
+                    k,
+                    lead.id,
+                    "says it is coming nearer" if still is False else "did not say",
+                )
+                continue
+            if _st.pass_on(self.agents_dir, mid, n, k, other.id) is None:
+                continue
+            holds[member.id] = holds.get(member.id, 1) - 1
+            holds[other.id] = holds.get(other.id, 0) + 1
+            if self._give_work(
+                other,
+                _as.go_on_text(ask, issuer, "", "", n, k, mid, passed=(name, goes, found)),
+                behind=(_st.CHECK_MARK,),
+            ):
+                _st.went_on(self.agents_dir, mid, n, k)
+            moved += 1
+            logger.info(
+                "Asked: what %s asked for (%s) stood where it was at %s.%s through %d goes "
+                "by %s; it is %s's now",
+                issuer,
+                what,
+                n,
+                k,
+                goes,
+                member.id,
+                other.id,
+            )
+        return moved
+
+    def _goes_on(self, member: Agent, n: int, k: int, check: dict[str, Any]) -> int:
+        """How many times a member has gone on with a check and finished,
+        since it came into their hands: counted from their record of work
+        done."""
+        from cortiva.core import asks as _as
+
+        since = 0.0
+        passed = [p for p in check.get("passed") or [] if isinstance(p, dict)]
+        if passed:
+            try:
+                since = datetime.fromisoformat(str(passed[-1].get("at"))).timestamp()
+            except ValueError:
+                since = 0.0
+        head = f"{_as.GO_ON_MARK} {n}.{k}:"
+        return sum(
+            1
+            for d in self._done_recent(member, days=30.0)
+            if str(d.get("description") or "").startswith(head) and float(d.get("at") or 0) > since
+        )
+
+    def _other_hands(
+        self,
+        team: list[tuple[str, str, str]],
+        check: dict[str, Any],
+        *,
+        lead: str = "",
+        holds: dict[str, int] | None = None,
+    ) -> Agent | None:
+        """A member of the team who has not yet had a check and is working:
+        of the members who do the work, whoever holds fewest of the things
+        asked for that are not yet there (``holds``), in the team's order
+        where they hold the same, and the lead after them. None when all
+        have had it.
+
+        Taken in the team's order alone, four things went to the first
+        member within half an hour, and that member had been stopped by the
+        system for eight hours (Mini-2, 9 Dec 2026)."""
+        had = {str(check.get("who") or "")} | {
+            str(p.get("from") or "") for p in check.get("passed") or [] if isinstance(p, dict)
+        }
+        doing = [aid for aid, _, _ in team if aid != lead]
+        doing.sort(key=lambda aid: (holds or {}).get(aid, 0))
+        return next(
+            (
+                self.agents[aid]
+                for aid in [*doing, lead]
+                if aid
+                and aid not in had
+                and aid in self.agents
+                and self.resource_guard.stopped(aid) is None
+            ),
+            None,
+        )
+
+    # Put before the lead again this often while a member stays stopped.
+    _STOPPED_SAY_EVERY_S = 4 * 3600.0
+
+    def _stopped_in_team(self, team: list[tuple[str, str, str]]) -> dict[str, str]:
+        """For each member of a team the system has stopped until someone
+        puts it right: since when and why, in a sentence."""
+        from datetime import UTC
+
+        out: dict[str, str] = {}
+        for aid, _name, _role in team:
+            stop = self.resource_guard.stopped(aid)
+            if stop is None or not stop[2]:
+                continue
+            at = datetime.fromtimestamp(stop[0], UTC)
+            when = f"{at.day} {at:%b %H:%M} UTC"
+            out[aid] = f"stopped by the system since at least {when} and cannot work: {stop[1]}"
+        return out
+
+    def _place_who_is_stopped(self, lead: Agent, mission: dict[str, Any]) -> int:
+        """A member of the team whose every cycle the system refuses is put
+        at the head of the lead's list with the reason: once, and again
+        every four hours while it lasts. Returns how many were placed.
+
+        A team's two busiest members were refused every cycle for ten hours
+        over the size of the record their own sessions keep. The only trace
+        was a line in the log: the lead went on turning work to both, and
+        was given one of them to ask what was in the way (Mini-2, 9 Dec
+        2026)."""
+        if lead.task_queue is None:
+            return 0
+        team = self._mission_team(mission)
+        issuer = self._mission_setter(mission)[0]
+        said: dict[str, float] = self.__dict__.setdefault("_stopped_said", {})
+        stopped = self._stopped_in_team(team)
+        for aid in [a for a in said if a not in stopped]:
+            del said[aid]
+        now = time.time()
+        placed_n = 0
+        for aid, name, _role in team:
+            if aid not in stopped or aid == lead.id or now < said.get(aid, 0.0):
+                continue
+            who = name or aid
+            item = (
+                f"{who} is {stopped[aid]}. Asking {who} gets no answer and what {who} holds "
+                f"stands still while it lasts. It is not {who}'s doing and it does not pass "
+                f"by waiting: tell {issuer} today, once, with the reason as it is given "
+                "here, and give what cannot wait to someone who is working"
+            )
+            placed = self._plan_with_arrivals(lead, "NOW: " + item, limit=1, why="Stopped")
+            if placed is None:
+                continue
+            said[aid] = now + self._STOPPED_SAY_EVERY_S
+            lead.update_plan(placed)
+            self._write_plan(lead)
+            self._last_plan_ts[lead.id] = time.time()
+            placed_n += 1
+            logger.warning("Stopped: %s is shown that %s is %s", lead.id, aid, stopped[aid])
+        return placed_n
+
+    async def _weigh_claims(self, lead: Agent, mission: dict[str, Any]) -> None:
+        """Have what a member says is there weighed against the setter's own
+        words by a colleague who did not do it. Yes: the ask is seen. No:
+        the check is not in order after all, and what is still missing is
+        the member's work."""
+        from cortiva.core import asks as _as
+        from cortiva.core import stages as _st
+
+        mid = str(mission["mission_id"])
+        waiting = _as.claims(_as.of(self.agents_dir, mid))
+        if not waiting:
+            return
+        issuer = self._mission_setter(mission)[0]
+        team = self._mission_team(mission)
+        title = str(mission.get("title") or "")
+        for ask in waiting:
+            held = ask.get("claim") or {}
+            doer = str(held.get("by") or "")
+            # The lead weighs it, unless it is the lead's own.
+            weigher = lead if lead.id != doer else None
+            if weigher is None:
+                weigher = next(
+                    (self.agents[aid] for aid, _, _ in team if aid != doer and aid in self.agents),
+                    None,
+                )
+            if weigher is None:
+                continue
+            name = next((nm for aid, nm, _ in team if aid == doer and nm), doer)
+            so, why, missing = _as.parse_weigh(
+                await self._ponder_as(
+                    weigher, _as.weigh_prompt(issuer, ask, name, title), _st.SYSTEM
+                )
+            )
+            n, k = int(held.get("stage") or 0), int(held.get("check") or 0)
+            _as.weighed(self.agents_dir, mid, int(ask["n"]), so, weigher.id, why)
+            what = str(ask.get("what"))[:120]
+            if so:
+                logger.info(
+                    "Asked: %s weighed what %s says is there (%s) against what %s wrote: it is. %s",
+                    weigher.id,
+                    doer,
+                    what,
+                    issuer,
+                    why[:200],
+                )
+            elif so is False:
+                still = missing or why or "what was asked for is not yet there to be seen"
+                ok, _said, fixes = _st.record_found(
+                    self.agents_dir,
+                    mid,
+                    n,
+                    k,
+                    weigher.id,
+                    order="not-in-order",
+                    found=(
+                        f"{weigher.id} weighed what {doer} said was there against what "
+                        f"{issuer} wrote, and it is not yet what was asked for: {why}"
+                    ),
+                    fix=still,
+                )
+                member = self.agents.get(doer)
+                record = _st.of(self.agents_dir, mid) or {}
+                if ok and member is not None:
+                    for one in fixes:
+                        self._give_work(
+                            member,
+                            _st.fix_text(record, n, k, one),
+                            behind=(_st.CHECK_MARK,),
+                        )
+                logger.info(
+                    "Asked: %s weighed what %s says is there (%s) against what %s wrote: "
+                    "not yet. %s Still missing, now %s's work: %s",
+                    weigher.id,
+                    doer,
+                    what,
+                    issuer,
+                    why[:200],
+                    doer,
+                    still[:200],
+                )
+
+    async def _apply_stops(self, lead: Agent, mission: dict[str, Any]) -> None:
+        """Take what whoever set the mission said to stop off the way: the
+        checks that are about it are set aside, and a condition that still
+        asks for it is worded again. One stop at a time, one small question
+        for the checks and one for each condition, each put once about what
+        it has not yet been put about, so a stop goes on holding as new
+        checks are made."""
+        from cortiva.core import asks as _as
+        from cortiva.core import missions as _ms
+        from cortiva.core import stages as _st
+
+        mid = str(mission["mission_id"])
+        standing = [int(a["n"]) for a in _as.stops(_as.of(self.agents_dir, mid))]
+        if not standing:
+            return
+        issuer = self._mission_setter(mission)[0]
+        owns = self._owns_mission_register(lead, mission)
+        said = _st._mission_line(mission)
+        title = str(mission.get("title") or "")
+        changed = False
+        for stop_n in standing:
+            stop = _as.ask_of(_as.of(self.agents_dir, mid), stop_n) or {}
+            what = str(stop.get("what"))[:120]
+            # The first time a stop is applied the way changes under the
+            # lead and she looks again. A check made later and set aside
+            # does not bring her back: she made one at each steer, each was
+            # set aside, and each brought her back to make another.
+            first = stop.get("state") == _as.OPEN
+            lines = dict(_st.open_checks(_st.of(self.agents_dir, mid) or {}))
+            todo = _as.unweighed(stop, list(lines))
+            if todo:
+                answer = await self._ponder_as(
+                    lead,
+                    _as.aside_prompt(issuer, stop, [lines[k] for k in todo], said),
+                    _st.SYSTEM,
+                )
+                pairs = [p for p in _as.parse_aside(answer) if f"{p[0]}.{p[1]}" in todo]
+                aside = _st.set_aside(self.agents_dir, mid, pairs, f"{issuer} said to stop: {what}")
+                took = [f"{a}.{b}" for a, b in aside]
+                if took:
+                    changed = changed or first
+                    logger.info(
+                        "Asked: %s said to stop '%s'; %s sets aside %s, no more work goes to them",
+                        issuer,
+                        what,
+                        lead.id,
+                        ", ".join(took),
+                    )
+                _as.mark_weighed(self.agents_dir, mid, stop_n, todo, took)
+                stop = _as.ask_of(_as.of(self.agents_dir, mid), stop_n) or stop
+            if not owns:
+                continue
+            for cid, describe in self._amendable_conditions(
+                next((m for m in _ms.load(self.agents_dir) if str(m["mission_id"]) == mid), mission)
+            ):
+                if cid not in _as.conditions_unweighed(stop, [cid]):
+                    continue
+                answer = await self._ponder_as(
+                    lead, _as.condition_prompt(issuer, stop, describe, title), _st.SYSTEM
+                )
+                wording = _as.parse_condition(answer, describe)
+                if wording:
+                    ok, why = _ms.amend(
+                        self.agents_dir, lead.id, condition=cid, describe=wording, mission_id=mid
+                    )
+                    logger.info(
+                        "Mission %s: %s %s condition %s, since %s said to stop '%s': %s",
+                        mid,
+                        lead.id,
+                        "words again" if ok else "could not word again",
+                        cid,
+                        issuer,
+                        what,
+                        wording[:300] if ok else why,
+                    )
+                    if ok:
+                        changed = True
+                        self._emit("mission.amended", mission_id=mid, condition=cid, by=lead.id)
+                        self._mission_probed_at = 0.0
+                _as.mark_condition(self.agents_dir, mid, stop_n, cid)
+                stop = _as.ask_of(_as.of(self.agents_dir, mid), stop_n) or stop
+        if changed:
+            # The way is not what it was when the lead last looked.
+            _st.forget_steer(self.agents_dir, mid)
+            _as.touch(self.agents_dir, mid)
+        # What the team says it waits on is weighed against the stops too,
+        # all of them in one question. A wait that is for something stopped
+        # is kept and says so; it does not bring the lead back to steer.
+        ledger = _as.of(self.agents_dir, mid)
+        waits = _st.standing_waits(_st.of(self.agents_dir, mid) or {})
+        todo_w = set(_as.waits_unweighed(ledger, [key for key, _ in waits]))
+        waiting = [(key, line) for key, line in waits if key in todo_w]
+        if waiting:
+            answer = await self._ponder_as(
+                lead,
+                _as.waits_prompt(
+                    issuer,
+                    ledger,
+                    [f"{i}. {line}" for i, (_key, line) in enumerate(waiting, 1)],
+                    said,
+                ),
+                _st.SYSTEM,
+            )
+            notes: dict[str, str] = {}
+            for i, stop_n in _as.parse_waits(answer):
+                halted = _as.ask_of(ledger, stop_n)
+                if 1 <= i <= len(waiting) and halted is not None and halted in _as.stops(ledger):
+                    notes[waiting[i - 1][0]] = _as.stop_note(issuer, halted)
+            if _st.note_waits(self.agents_dir, mid, notes):
+                logger.info(
+                    "Asked: %s is not asked again for: %s",
+                    issuer,
+                    "; ".join(line for key, line in waiting if key in notes)[:400],
+                )
+            _as.mark_waits(self.agents_dir, mid, [key for key, _ in waiting])
+
+    def _stages_have(self, mission: dict[str, Any]) -> str:
+        from cortiva.core import missions as _ms
+        from cortiva.core import routes as _rt
+
+        note = _ms.have_note(self.agents_dir, mission)[0]
+        return _rt.page_digest(note, (500, 900, 1500, 900, 1800)) if note else ""
+
+    async def _lay_out_stages(self, lead: Agent, mission: dict[str, Any]) -> None:
+        """Ask the lead for the way to the end: the stages, then each stage
+        by itself, then who makes each check. Each is its own question."""
+        from cortiva.core import stages as _st
+
+        mid = str(mission["mission_id"])
+        have = self._stages_have(mission)
+        end, names = _st.parse_stages(
+            await self._ponder_as(lead, _st.stages_prompt(mission, have), _st.SYSTEM)
+        )
+        if not names:
+            logger.info("Stages: %s named no way to the end of %s", lead.id, mid)
+            return
+        logger.info(
+            "Stages: %s lays out the way to '%s' in %d stages: %s",
+            lead.id,
+            end[:120],
+            len(names),
+            " → ".join(n[:60] for n in names),
+        )
+        numbers = self._measures_context(lead)
+        laid: list[tuple[str, bool | None, str, str, list[str], list[str]]] = []
+        for n in range(1, len(names) + 1):
+            ours, read, known, checks, own = _st.parse_stage(
+                await self._ponder_as(
+                    lead, _st.stage_prompt(mission, names, n, have, numbers), _st.SYSTEM
+                )
+            )
+            laid.append((names[n - 1], ours, read, known, checks, own))
+            logger.info(
+                "Stages: %s on stage %d (%s): %d check(s) named, %d thing(s) the team "
+                "could itself do; believes: %s",
+                lead.id,
+                n,
+                names[n - 1][:60],
+                len(checks),
+                len(own),
+                known[:120] or "not said",
+            )
+        record = _st.lay_out(mission, lead.id, end, laid)
+        team = self._mission_team(mission)
+        holding = {aid: 0 for aid, _, _ in team}
+        for stage in record["stages"]:
+            if not stage["checks"]:
+                continue
+            # Who is nearest a check is answered, not deliberated: pondered,
+            # each stage took the lead four to six minutes of thinking to
+            # share out five checks (Mini-2, 3 Dec 2026).
+            given = _st.parse_give(
+                await self._ponder_as(
+                    lead, _st.give_prompt(mission, stage, team, holding), _st.SYSTEM, quick=True
+                )
+            )
+            for k, said in given:
+                who = self._member_named(said, team)
+                if who and _st.give(record, int(stage["n"]), k, who):
+                    holding[who] = holding.get(who, 0) + 1
+        # A check given to nobody is nobody's: the rest go round the team.
+        others = [aid for aid, _, _ in team if aid != lead.id] or [lead.id]
+        for s in record["stages"]:
+            for c in s["checks"]:
+                if not c.get("who"):
+                    # To whoever holds fewest.
+                    c["who"] = min(others, key=lambda aid: holding.get(aid, 0))
+                    holding[c["who"]] = holding.get(c["who"], 0) + 1
+        records = _st.load(self.agents_dir)
+        records[mid] = record
+        _st.save(self.agents_dir, records)
+        total, _, _ = _st.counts(record)
+        logger.info("Stages: the way to the end of %s is laid out, %d check(s) given", mid, total)
+        self._place_checks(mission, record)
+
+    def _finished_since(self, agent_id: str, since_iso: str) -> list[str]:
+        """What a member finished since a moment, from their ledger."""
+        import json as _json
+        from datetime import UTC, datetime
+
+        try:
+            floor = datetime.fromisoformat(since_iso)
+            if floor.tzinfo is None:
+                floor = floor.replace(tzinfo=UTC)
+            at = floor.timestamp()
+        except ValueError:
+            at = time.time() - 86400
+        out: list[str] = []
+        try:
+            ledger = self.agents_dir / agent_id / self._DONE_LEDGER
+            for line in ledger.read_text(encoding="utf-8").splitlines():
+                rec = _json.loads(line)
+                if float(rec.get("at") or 0) >= at:
+                    out.append(str(rec.get("description") or "")[:110])
+        except (OSError, ValueError):
+            pass
+        return out
+
+    async def _steer_stages(self, lead: Agent, mission: dict[str, Any]) -> None:
+        """Ask the lead to steer from what the team found, and act on it:
+        members turned to what comes first, further checks given."""
+        from cortiva.core import asks as _as
+        from cortiva.core import stages as _st
+
+        mid = str(mission["mission_id"])
+        record = _st.of(self.agents_dir, mid)
+        if record is None:
+            return
+        team = self._mission_team(mission)
+        issuer = self._mission_setter(mission)[0]
+        # What whoever set the mission said to stop is taken off the way
+        # before the lead is asked where the work goes.
+        try:
+            await self._apply_stops(lead, mission)
+        except Exception:
+            logger.exception("could not apply what %s said to stop on %s", issuer, mid)
+        record = _st.of(self.agents_dir, mid) or record
+        asked = self._asks_block(mission)
+        since = str(record.get("reviewed_at") or record.get("at") or "")
+        finished = {aid: self._finished_since(aid, since)[-6:] for aid, _, _ in team}
+        closed = ""
+        try:
+            from cortiva.core import allhands as _ah
+
+            last = _ah.latest(self.agents_dir)
+            if str(last.get("ended_at") or "") > since:
+                closed = str(last.get("closing") or "")
+        except Exception:
+            logger.debug("no stand-up to steer from", exc_info=True)
+        review = _st.parse_review(
+            await self._ponder_as(
+                lead,
+                _st.review_prompt(
+                    mission,
+                    record,
+                    team,
+                    finished,
+                    self._measures_context(lead),
+                    closed,
+                    self._what_is_held(lead),
+                    asked,
+                    issuer,
+                    self._stopped_in_team(team),
+                ),
+                _st.SYSTEM,
+            )
+        )
+        # Someone on the team is not someone outside it: a lead named
+        # herself as the one a key was waited on from. What is said to wait
+        # on a member is put to that member, who says whether they hold it.
+        outside = []
+        on_members: list[tuple[str, str]] = []
+        for who_outside, what in review["waits"]:
+            named = self._member_named(who_outside, team)
+            if named:
+                logger.info(
+                    "Stages: %s named %s, who is on the team, as someone outside it (%s)",
+                    lead.id,
+                    who_outside[:40],
+                    what[:120],
+                )
+                on_members.append((named, what))
+            else:
+                outside.append((who_outside, what))
+        review["waits"] = outside
+        record = _st.record_review(self.agents_dir, mid, review) or record
+        total, looked, faulty = _st.counts(record)
+        logger.info(
+            "Stages: %s steers %s (%d of %d checks made, %d not in order): %s; work goes "
+            "first to stage %s. %s",
+            lead.id,
+            mid,
+            looked,
+            total,
+            faulty,
+            "what is ours is in order"
+            if record.get("ready")
+            else "what is ours is not yet in order",
+            record.get("focus") or "(not said)",
+            str(record.get("why") or "")[:200],
+        )
+        # What whoever set the mission asked for, as the lead answers it: a
+        # member sees to it as a check on the way, or it is there to be
+        # seen, or it is stopped, or it is a plain no.
+        asks_record = _as.of(self.agents_dir, mid)
+        for n, said, rest in _as.parse_answers(review["asked"]):
+            ask = _as.ask_of(asks_record, n)
+            if ask is None or ask.get("state") != _as.OPEN:
+                continue
+            word = said.strip().upper()
+            what = str(ask.get("what"))[:120]
+            if word == "SEEN":
+                # Said by the lead, it is weighed by a colleague like anything
+                # a member says is there. Closed on her word, "thousands
+                # more articles" was answered with a count of leads, and
+                # four more asks with it in one steer, two of them after a
+                # weighing had found them not yet there (Mini-2, 8 Dec 2026).
+                pair = next(
+                    (
+                        (int(st_["n"]), int(c["k"]))
+                        for st_ in record.get("stages") or []
+                        for c in st_.get("checks") or []
+                        if int(c.get("ask") or 0) == n and c.get("order") != "set aside"
+                    ),
+                    (0, 0),
+                )
+                if not ask.get("claim") and _as.claim(
+                    self.agents_dir, mid, n, by=lead.id, found=rest, stage=pair[0], check=pair[1]
+                ):
+                    logger.info(
+                        "Asked: %s says what %s asked for (%s) can be seen; it is to be "
+                        "weighed: %s",
+                        lead.id,
+                        issuer,
+                        what,
+                        rest[:200],
+                    )
+            elif word == "NOT":
+                _as.answer(self.agents_dir, mid, n, _as.NOT, rest)
+                logger.info(
+                    "Asked: %s says what %s asked for (%s) will not be done: %s",
+                    lead.id,
+                    issuer,
+                    what,
+                    rest[:200],
+                )
+            elif ask.get("kind") == _as.WANTS:
+                who = self._member_named(said, team)
+                at = re.search(r"\d+", rest)
+                if not who:
+                    continue
+                records = _st.load(self.agents_dir)
+                live = records.get(mid)
+                if live is None:
+                    continue
+                # Someone is on it already: it stays theirs. Named again at
+                # each steer, an ask changed hands each time.
+                holder = next(
+                    (
+                        str(c.get("who") or "")
+                        for st_ in live.get("stages") or []
+                        for c in st_.get("checks") or []
+                        if int(c.get("ask") or 0) == n and c.get("order") != "set aside"
+                    ),
+                    "",
+                )
+                if holder in self.agents:
+                    continue
+                wording = _as.check_wording(ask, issuer)
+                check = None
+                for stage_n in (int(at.group(0)) if at else 0, int(live.get("focus") or 0), 1):
+                    check = _st.add_check(live, stage_n, wording, who, ask=n)
+                    if check is not None:
+                        break
+                if check is not None:
+                    _st.save(self.agents_dir, records)
+                    logger.info(
+                        "Asked: %s gives %s what %s asked for (%s) to see to, as check %s",
+                        lead.id,
+                        who,
+                        issuer,
+                        what,
+                        check.get("k"),
+                    )
+        record = _st.of(self.agents_dir, mid) or record
+        lead_name = self._lead_name(lead, team)
+        holds = self._what_is_held(lead)
+        turned: set[tuple[str, str]] = set()
+
+        async def turn(who: str, text: str, *, own: bool = False) -> None:
+            """Give a member what the lead asks of them, once they have
+            said it can be done with what the team holds. ``own`` is the
+            lead's own name put to something."""
+            member = self.agents.get(who)
+            if member is None or (who, text) in turned:
+                return
+            turned.add((who, text))
+            # What whoever set the mission said to stop is not taken up,
+            # whoever asks for it.
+            ledger = _as.of(self.agents_dir, mid)
+            if _as.stops(ledger):
+                try:
+                    toward = _as.parse_told(
+                        await self._ponder_as(
+                            member, _as.told_prompt(issuer, ledger, lead_name, text), _st.SYSTEM
+                        ),
+                        ledger,
+                    )
+                except Exception:
+                    logger.debug("could not ask %s whether it was stopped", who, exc_info=True)
+                    toward = 0
+                halted = _as.ask_of(ledger, toward) if toward else None
+                if halted is not None:
+                    why = f"{issuer} said to stop this ({_as.stop_note(issuer, halted)})"
+                    _st.not_taken_up(self.agents_dir, mid, who, text, why)
+                    logger.info(
+                        "Asked: %s does not take up what %s asked, since %s said to stop '%s': %s",
+                        who,
+                        lead.id,
+                        issuer,
+                        str(halted.get("what"))[:100],
+                        text[:200],
+                    )
+                    return
+            # The one told to do a thing says whether it can be done.
+            if holds:
+                try:
+                    held, missing, holder, instead = _st.parse_can(
+                        await self._ponder_as(
+                            member, _st.can_prompt(text, lead_name, holds, own=own), _st.SYSTEM
+                        )
+                    )
+                except Exception:
+                    logger.debug("could not ask %s whether it can be done", who, exc_info=True)
+                    held, missing, holder, instead = None, "", "", ""
+                if held is False:
+                    logger.info(
+                        "Stages: %s cannot do what %s asked with what the team holds "
+                        "(missing: %s; held by: %s): %s",
+                        who,
+                        lead.id,
+                        missing[:140] or "not said",
+                        holder[:60] or "not said",
+                        text[:160],
+                    )
+                    if self._member_named(holder, team):
+                        holder = ""
+                    _st.add_wait(self.agents_dir, mid, holder, missing or text, by=who)
+                    if not instead:
+                        return
+                    text = (
+                        f'{instead} (You were asked: "{text[:200]}". That takes what the '
+                        f"team does not hold: {missing[:160] or 'not said'}.)"
+                    )
+            work = _st.own_text(record, text) if own else _st.steer_text(record, lead_name, text)
+            if self._give_work(member, work):
+                logger.info("Stages: %s turns %s to: %s", lead.id, who, text[:200])
+
+        for said, text in review["tell"]:
+            who = self._member_named(said, team)
+            if who and who != lead.id:
+                await turn(who, text)
+        # Something the team can do itself is done by whoever's name is on it.
+        for said, _n, text in review["own_by"]:
+            who = self._member_named(said, team)
+            if who:
+                await turn(who, text, own=who == lead.id)
+        for who, what in on_members:
+            if who == lead.id:
+                await turn(who, what, own=True)
+            else:
+                await turn(who, f"The team is said to wait on you for this: {what}")
+        if review["check"]:
+            records = _st.load(self.agents_dir)
+            live = records.get(mid)
+            if live is not None:
+                for said, n, text in review["check"]:
+                    who = self._member_named(said, team)
+                    if who and _st.add_check(live, n, text, who) is not None:
+                        logger.info(
+                            "Stages: %s asks %s to check at stage %d: %s",
+                            lead.id,
+                            who,
+                            n,
+                            text[:140],
+                        )
+                _st.save(self.agents_dir, records)
+        for who_outside, what in review["waits"]:
+            logger.info("Stages: %s waits on %s for: %s", mid, who_outside[:60], what[:200])
+        for n, text in review["own"]:
+            logger.info(
+                "Stages: %s names what the team can itself do at stage %d: %s",
+                lead.id,
+                n,
+                text[:200],
+            )
+        if review["say"]:
+            logger.info("Stages: %s on where %s stands: %s", lead.id, mid, review["say"][:300])
+
+    async def _ipc_stage_list(
+        self, token: str = "", full: bool = False, **_: Any
+    ) -> dict[str, Any]:
+        who = self._chat_whoami(token)
+        if who is None:
+            return {"ok": False, "error": "this session has no valid token"}
+        agent = self.agents.get(who[0])
+        text = self._stages_context(agent, full=bool(full)) if agent is not None else ""
+        return {"ok": True, "text": text or "No way to the end has been laid out yet."}
+
+    async def _ipc_stage_found(
+        self,
+        token: str = "",
+        mission: str = "",
+        stage: int = 0,
+        check: int = 0,
+        order: str = "",
+        found: str = "",
+        fix: str = "",
+        needs: str = "",
+        **_: Any,
+    ) -> dict[str, Any]:
+        """A work session records what it saw when it made a check. A fault
+        it names becomes its agent's work to put right; what it has done
+        that waits on someone else's yes is put to them."""
+        from cortiva.core import missions as _ms
+        from cortiva.core import stages as _st
+
+        who = self._chat_whoami(token)
+        if who is None:
+            return {"ok": False, "error": "this session has no valid token"}
+        agent = self.agents.get(who[0])
+        if agent is None:
+            return {"ok": False, "error": "nobody here by that token"}
+        mid = str(mission or "").strip()
+        if not mid:
+            got = self._stages_record_for(agent)
+            if got is None:
+                return {"ok": False, "error": "no way to the end is laid out for your mission"}
+            mid = str(got[0]["mission_id"])
+        before = _st.check_of(_st.of(self.agents_dir, mid) or {}, int(stage), int(check)) or {}
+        still = before.get("order") == "not in order" and not before.get("again")
+        ok, said, fixes = _st.record_found(
+            self.agents_dir,
+            mid,
+            int(stage),
+            int(check),
+            agent.id,
+            order=order,
+            found=found,
+            fix=fix,
+        )
+        if not ok:
+            return {"ok": False, "error": said}
+        record = _st.of(self.agents_dir, mid) or {}
+        noted = ""
+        if said == "in order" and before.get("ask"):
+            # What whoever set the mission asked for is said to be there.
+            from cortiva.core import asks as _as
+
+            # It is not seen on the say of whoever did it: a colleague
+            # weighs it against what was written.
+            done = _as.claim(
+                self.agents_dir,
+                mid,
+                int(before["ask"]),
+                by=agent.id,
+                found=str(found),
+                stage=int(stage),
+                check=int(check),
+            )
+            if done is not None:
+                noted = (
+                    " A colleague will now weigh this against what was asked for, in the "
+                    "words it was asked in. It counts as there when they agree; if they do "
+                    "not, what is still missing comes back to you."
+                )
+                logger.info(
+                    "Asked: %s says what was asked for (%s) is there to be seen; it is to "
+                    "be weighed: %s",
+                    agent.id,
+                    str(done.get("what"))[:120],
+                    " ".join(str(found).split())[:200],
+                )
+        asked = ""
+        if said != "in order" and str(needs or "").strip():
+            asked = self._ask_for_yes(agent, mid, record, int(stage), int(check), needs)
+            record = _st.of(self.agents_dir, mid) or record
+        if still and said == "not in order":
+            # Found faulty before and faulty still: the mending is already
+            # somebody's. Looked at again and again while a fix waited on a
+            # colleague, one check made nine pieces of work out of status
+            # notes ("requests sent to both inboxes") in an hour (Mini-2,
+            # 3 Dec 2026).
+            logger.info(
+                "Stages: %s looked at %s.%s again and it is still not in order: %s",
+                agent.id,
+                stage,
+                check,
+                " ".join(str(found).split())[:200],
+            )
+            return {
+                "ok": True,
+                "text": f"recorded: check {stage}.{check} is still not in order. The mending "
+                "is already given; record again when something on the real thing has changed, "
+                f"not before.{asked}",
+            }
+        logger.info(
+            "Stages: %s looked at %s.%s and found it %s: %s",
+            agent.id,
+            stage,
+            check,
+            said,
+            " ".join(str(found).split())[:240],
+        )
+        # Looking comes before mending: a fault waits behind the checks still
+        # to be made, the costliest fault ahead of the others, until the lead
+        # has seen enough to say where the work goes first.
+        for one in fixes:
+            if self._give_work(
+                agent,
+                _st.fix_text(record, int(stage), int(check), one),
+                behind=(_st.CHECK_MARK, _st.FIX_MARK),
+            ):
+                logger.info("Stages: %s is to put right: %s", agent.id, one[:160])
+        m = next((x for x in _ms.load(self.agents_dir) if str(x["mission_id"]) == mid), None)
+        if m is not None:
+            self._place_checks(m, record)
+        tail = (
+            f" The {len(fixes)} fault(s) you named are now your work, the costliest first."
+            if fixes
+            else ""
+        )
+        return {
+            "ok": True,
+            "text": f"recorded: check {stage}.{check} is {said}. Your lead and the team now "
+            f"see what you found.{tail}{asked}{noted}",
+        }
+
+    def _ask_for_yes(
+        self,
+        agent: Agent,
+        mid: str,
+        record: dict[str, Any],
+        stage: int,
+        check: int,
+        needs: str,
+    ) -> str:
+        """Put what waits on someone's yes where it will be answered. A
+        teammate has it as their next work, ahead of what they would
+        start; someone outside the team is kept on the page for the lead
+        to carry. Returns what to tell the member who asked."""
+        import re as _re
+
+        from cortiva.core import missions as _ms
+        from cortiva.core import stages as _st
+
+        m = next((x for x in _ms.load(self.agents_dir) if str(x["mission_id"]) == mid), None)
+        team = self._mission_team(m) if m is not None else []
+        asker = next((name for aid, name, _ in team if aid == agent.id and name), agent.id)
+        told: list[str] = []
+        for said, what in _st.parse_needs(needs):
+            names = [x for x in _re.split(r"\s*(?:,|/|&|\bor\b|\band\b)\s*", said) if x.strip()]
+            members = [w for w in (self._member_named(x, team) for x in names) if w]
+            mates = [w for w in members if w != agent.id and w in self.agents]
+            if mates:
+                # Where a teammate's yes will do, it is asked of the teammate.
+                who = mates[0]
+                name = next((nm for aid, nm, _ in team if aid == who and nm), who)
+                if not _st.note_need(self.agents_dir, mid, stage, check, who, what, agent.id):
+                    told.append(f"{name} has already been asked for this")
+                    continue
+                if self._give_work(
+                    self.agents[who], _st.yes_text(record, stage, check, asker, what)
+                ):
+                    logger.info(
+                        "Stages: %s has done their part at %s.%s; it waits on %s's yes, "
+                        "now %s's next work: %s",
+                        agent.id,
+                        stage,
+                        check,
+                        who,
+                        who,
+                        what[:160],
+                    )
+                told.append(f"{name} now has it as their next work")
+            elif members:
+                continue  # their own to do
+            else:
+                fresh = _st.note_need(self.agents_dir, mid, stage, check, said, what, agent.id)
+                _st.add_wait(self.agents_dir, mid, said, what, by=agent.id, n=stage, k=check)
+                logger.info(
+                    "Stages: %s has done their part at %s.%s; it waits on %s, outside the team: %s",
+                    agent.id,
+                    stage,
+                    check,
+                    said[:60],
+                    what[:160],
+                )
+                # Something whoever set the mission asked for does not stand
+                # still on a question back: going on is the member's work.
+                went_on = False
+                held = _st.check_of(record, stage, check) or {}
+                if fresh and held.get("ask") and m is not None:
+                    from cortiva.core import asks as _as
+
+                    ask = _as.ask_of(_as.of(self.agents_dir, mid), int(held["ask"]))
+                    queue = agent.task_queue.tasks if agent.task_queue else []
+                    going = f"{_as.GO_ON_MARK} {stage}.{check}:"
+                    if ask is not None and not any(
+                        (t.description or "").startswith(going)
+                        and t.status in ("pending", "in_progress")
+                        for t in queue
+                    ):
+                        issuer = self._mission_setter(m)[0]
+                        went_on = self._give_work(
+                            agent,
+                            _as.go_on_text(ask, issuer, said, what, stage, check, mid),
+                            behind=(_st.CHECK_MARK,),
+                        )
+                        if went_on:
+                            _st.went_on(self.agents_dir, mid, stage, check)
+                            logger.info(
+                                "Asked: %s goes on with what %s asked for (%s) without "
+                                "waiting on %s",
+                                agent.id,
+                                issuer,
+                                str(ask.get("what"))[:120],
+                                said[:60],
+                            )
+                told.append(
+                    f"it is on the page as waiting on {said}, for your lead to carry; "
+                    + (
+                        "going on without the answer is now your next work"
+                        if went_on
+                        else "do meanwhile what your team can do itself"
+                    )
+                )
+        if not told:
+            return ""
+        joined = "; ".join(told)
+        return f" {joined[:1].upper()}{joined[1:]}."
+
     def _kick_measure_probe(self) -> None:
         """Read every declared number if a read is due and none is running.
         Network calls, so off the loop; the heartbeat never waits."""
@@ -9442,10 +11721,141 @@ class Fabric:
                     value=value,
                 )
 
+            try:
+                self._ask_to_look_behind()
+            except Exception:
+                logger.debug("could not ask for a look behind a number", exc_info=True)
+
         try:
             self._measure_probe_task = asyncio.get_running_loop().create_task(_run())
         except RuntimeError:
             logger.debug("no running loop for the measure probe", exc_info=True)
+
+    def _look_behind_by(self, measure: dict[str, Any]) -> Agent | None:
+        """Who opens what a number counts: someone who works beside its
+        owner and is not its owner, where there is one. Whoever is held to
+        a number is the last to doubt it."""
+        import zlib
+
+        from cortiva.core import missions as _ms
+
+        owner = str(measure.get("owner") or "").lower()
+        missions = _ms.load(self.agents_dir)
+        beside: set[str] = set()
+        for m in _ms.for_agent(missions, owner):
+            team = {str(t).lower() for t in m.get("team") or []}
+            beside |= team or {a for a in self.agents}
+        others = sorted(a for a in beside if a != owner and a in self.agents)
+        if not others:
+            return self.agents.get(owner)
+        return self.agents[others[zlib.crc32(str(measure["id"]).encode()) % len(others)]]
+
+    def _ask_to_look_behind(self) -> None:
+        """Give someone the work of opening what a number counts, one number
+        at a time across the company. See measures.due_looks."""
+        import uuid
+
+        from cortiva.core import measures as _me
+
+        marks = (_me.LOOK_MARK, _me.SCRUB_MARK)
+        for a in self.agents.values():
+            for t in a.task_queue.tasks if a.task_queue else []:
+                if (t.description or "").startswith(marks) and t.status in (
+                    "pending",
+                    "in_progress",
+                ):
+                    return  # One at a time: a look is careful work.
+        state = _me.load_state(self.agents_dir)
+        asked: dict[str, float] = getattr(self, "_look_asked", None) or {}
+        self._look_asked = asked
+        for m in _me.due_looks(_me.load(self.agents_dir), state):
+            mid = str(m["id"])
+            if time.time() - asked.get(mid, 0.0) < 86400.0:
+                continue
+            agent = self._look_behind_by(m)
+            if agent is None:
+                continue
+            asked[mid] = time.time()
+            if agent.task_queue is None:
+                agent.task_queue = TaskQueue(tasks=[])
+            queue = agent.task_queue.tasks
+            top = max((t.priority for t in queue), default=1)
+            text = _me.look_text(m, float(state[mid]["value"]))
+            queue.insert(0, Task(id=uuid.uuid4().hex[:12], description=text, priority=top))
+            logger.info("Numbers: %s is to look behind '%s' (%s)", agent.id, mid, m.get("owner"))
+            return
+
+    async def _ipc_measure_looked(
+        self,
+        token: str = "",
+        name: str = "",
+        seen: int = 0,
+        belong: int = 0,
+        found: str = "",
+        scrub_by: str = "",
+        **_: Any,
+    ) -> dict[str, Any]:
+        """A work session says what it saw when it opened what a number
+        counts. What does not belong becomes someone's work to clean."""
+        import uuid
+
+        who = self._chat_whoami(token)
+        if who is None:
+            return {"ok": False, "error": "this session has no valid token"}
+        from cortiva.core import measures as _me
+
+        rows = _me.load(self.agents_dir)
+        want = _me._slug(name)
+        m = next((r for r in rows if want in (r["id"], _me._slug(str(r.get("name") or "")))), None)
+        if m is None:
+            return {"ok": False, "error": f"no number called '{name}'"}
+        mid = str(m["id"])
+        ok, said = _me.record_look(
+            self.agents_dir, mid, who[0], seen=int(seen), belong=int(belong), found=found
+        )
+        if not ok:
+            return {"ok": False, "error": said}
+        look = _me.look_of(_me.load_state(self.agents_dir), mid)
+        logger.info(
+            "Numbers: %s looked behind '%s': %s of %s belonged (%s)",
+            who[0],
+            mid,
+            belong,
+            seen,
+            str(look.get("found") or "")[:160],
+        )
+        if int(seen) == 0:
+            return {
+                "ok": True,
+                "text": f"recorded: '{mid}' cannot be looked behind yet, and is shown to "
+                "everyone as not known to be right.",
+            }
+        if int(belong) == int(seen):
+            return {"ok": True, "text": f"recorded: all {seen} looked at belong in '{mid}'."}
+        cleaner = self.agents.get(str(scrub_by or "").lower()) or self.agents.get(
+            str(m.get("owner") or "").lower()
+        )
+        if cleaner is None:
+            return {"ok": True, "text": "recorded; there is nobody to give the cleaning to."}
+        if cleaner.task_queue is None:
+            cleaner.task_queue = TaskQueue(tasks=[])
+        queue = cleaner.task_queue.tasks
+        if not any(
+            (t.description or "").startswith(f"{_me.SCRUB_MARK}: '{m.get('name')}'")
+            and t.status in ("pending", "in_progress")
+            for t in queue
+        ):
+            top = max((t.priority for t in queue), default=1)
+            queue.insert(
+                0,
+                Task(id=uuid.uuid4().hex[:12], description=_me.scrub_text(m, look), priority=top),
+            )
+            logger.info("Numbers: %s is to clean what '%s' counts", cleaner.id, mid)
+        return {
+            "ok": True,
+            "text": f"recorded: {belong} of {seen} belong in '{mid}'. Everyone now sees that "
+            f"beside the number, and {cleaner.id} has the cleaning of it as work.",
+        }
 
     def _mission_context(self, agent: Agent) -> str:
         """The end state of each mission this agent is on, as the fabric
@@ -9456,7 +11866,12 @@ class Fabric:
         try:
             from cortiva.core import missions as _ms
 
-            block = _ms.context_block(mine, state)
+            asked: dict[str, str] = {}
+            for m in mine:
+                said = self._asks_block(m, brief=True)
+                if said:
+                    asked[str(m["mission_id"])] = said
+            block = _ms.context_block(mine, state, asked=asked)
             holds = self._team_holds(mine, state) if _ms.team_guide(mine, state) else ""
             return f"{block}\n\n{holds}" if block and holds else block
         except Exception:
@@ -9621,6 +12036,15 @@ class Fabric:
         )
         if out.get("ok"):
             self._chat_note(who, "sent " + _tc.line(out["message"]))
+            sender = self.agents.get(who[0])
+            if out["message"]["kind"] == "blocked" and sender is not None:
+                doing = (getattr(self, "_session_tasks", None) or {}).get(who, "")
+                if doing:
+                    held: set[Any] = getattr(self, "_route_asks", None) or set()
+                    self._route_asks = held
+                    ask = asyncio.create_task(self._with_another_route(sender, doing, body))
+                    held.add(ask)
+                    ask.add_done_callback(held.discard)
             logger.info(
                 "Chat: %s %s -> %s (%s)",
                 who[0],
@@ -9748,6 +12172,10 @@ class Fabric:
             importance=self._SESSION_NOTE_KINDS[kind],
             metadata={"task_id": who[1], "source": "work_session", "task": task_desc[:300]},
         )
+        if how:
+            self._watch_notes().setdefault(who, []).append(
+                {"kind": kind, "text": str(text or "")[:2500]}
+            )
         logger.info("Memory: %s session noted a %s", who[0], kind)
         return {"ok": True, "id": getattr(rec, "id", "")}
 
@@ -9774,7 +12202,8 @@ class Fabric:
         return {
             "ok": True,
             "part": part,
-            "text": agent.read_identity(part) or "(empty)",
+            "text": (agent.plan_in_view() if part == "plan" else agent.read_identity(part))
+            or "(empty)",
         }
 
     _DEBRIEF_MIN_TOOLS = 5  # a session that barely touched anything has little to teach
@@ -9932,19 +12361,144 @@ class Fabric:
             "held by anyone on the team.\n" + "\n".join(lines)
         )
 
-    def _mission_orders_for_hands(self, agent: Agent) -> str:
+    def _mission_orders_for_hands(self, agent: Agent, *, report: bool = True) -> str:
         """The agent's unfinished missions for the session that does its work,
-        with where to check them. See missions.orders_for_hands."""
+        with where to check them, and what whoever set each has said since:
+        what is so, what is stopped, and what the team's own hands put in
+        as trials. ``report`` asks the session to name any trial of its
+        own. See missions.orders_for_hands and asks.for_hands."""
         mine, state = self._missions_for(agent)
         if not mine:
             return ""
         try:
             from cortiva.core import missions as _ms
 
-            return _ms.orders_for_hands(mine, state, self.agents_dir)
+            orders = _ms.orders_for_hands(mine, state, self.agents_dir)
         except Exception:
             logger.debug("mission orders failed for %s", agent.id, exc_info=True)
             return ""
+        if not orders:
+            return ""
+        parts = [orders]
+        try:
+            from cortiva.core import asks as _as
+
+            for m in mine:
+                mid = str(m["mission_id"])
+                if (state.get(mid) or {}).get("complete"):
+                    continue
+                said = _as.for_hands(_as.of(self.agents_dir, mid), self._mission_setter(m)[0])
+                if said:
+                    parts.append(said)
+            parts.append(_ms.OWN_NAME)
+            if report:
+                parts.append(_as.trial_ask())
+        except Exception:
+            logger.debug("what was said since failed for %s", agent.id, exc_info=True)
+        return "\n\n".join(parts)
+
+    # What comes before a file's path in a command that reads it.
+    _READS_RE = (
+        r"(?:\b(?:cat|less|more|head|tail|jq|grep|rg|awk|sed|cp|source)\b|open\(|load\(|<)"
+        r"[^|;&\n]{0,160}?"
+    )
+
+    def _others_credentials(self, agent: Agent, tool_name: str, tool_input: Any) -> set[str]:
+        """The colleagues whose credentials a step of this agent's session
+        reads, where the system keeps them: a file read, or a command that
+        reads the file. A message that names the file is not a read: told
+        that one member had read another's, three members wrote to each
+        other about it, and each message was taken for a fourth, fifth and
+        sixth reading (Mini-2, 9 Dec 2026)."""
+        data = tool_input if isinstance(tool_input, dict) else {}
+        tool = str(tool_name or "")
+        if tool == "Read":
+            text, reads = str(data.get("file_path") or ""), ""
+        elif tool == "Bash":
+            text, reads = str(data.get("command") or ""), self._READS_RE
+            said = re.sub(r"^\s*(?:cd\s+\S+\s*(?:&&|;)\s*)?", "", text)
+            if re.match(r"cortiva\s+(?:chat|mail|say)\b", said):
+                return set()
+        else:
+            return set()
+        if "credentials" not in text:
+            return set()
+        found: set[str] = set()
+        for aid in self.agents:
+            if aid != agent.id and re.search(
+                rf"{reads}agents/{re.escape(aid)}/credentials(?:\.json)?\b", text
+            ):
+                found.add(aid)
+        return found
+
+    def _place_borrowed_name(self, agent: Agent, others: list[str], task: str) -> int:
+        """A session that opened a colleague's credentials is put in front
+        of whoever leads the member's mission, with what it was doing.
+        Returns how many leads were shown it."""
+        # Once a day for each member and colleague: the fifth time is the
+        # same fact as the first, and the lead has it already.
+        said: dict[tuple[str, str], str] = self.__dict__.setdefault("_borrowed_said", {})
+        today = datetime.now().strftime("%Y-%m-%d")
+        others = [o for o in others if said.get((agent.id, o)) != today]
+        if not others:
+            return 0
+        from cortiva.core import missions as _ms
+
+        names = self._allhands_names()
+        who = names.get(agent.id, agent.id).split(" (")[0]
+        whose = " and ".join(names.get(o, o).split(" (")[0] for o in others)
+        shown = 0
+        mine, state = self._missions_for(agent)
+        for m in mine:
+            if (state.get(str(m["mission_id"])) or {}).get("complete"):
+                continue
+            lead = self._mission_lead(m)
+            if lead is None or lead.task_queue is None:
+                continue
+            issuer = self._mission_setter(m)[0]
+            item = (
+                f"{who}'s session read {whose}'s credentials while doing: \"{task[:160]}\". "
+                f"If it only looked at something, {who} has no access of their own to what "
+                f"the work needs: ask {issuer} for it, once, and until then that part is "
+                f"{whose}'s to do. If anything was approved, signed, pushed or sent under "
+                f"{whose}'s name, it was not {whose}'s own look: {whose} looks at it for "
+                f"themselves, and {issuer} is told what it was. {_ms.OWN_NAME}"
+            )
+            placed = self._plan_with_arrivals(lead, "NOW: " + item, limit=1, why="Own name")
+            if placed is None:
+                continue
+            lead.update_plan(placed)
+            self._write_plan(lead)
+            self._last_plan_ts[lead.id] = time.time()
+            for o in others:
+                said[(agent.id, o)] = today
+            shown += 1
+            break
+        return shown
+
+    def _keep_own_trials(self, agent: Agent, named: list[str], task: str) -> None:
+        """Keep what a member's session says it put into a live system as a
+        trial, with each mission the member is on."""
+        if not named:
+            return
+        try:
+            from cortiva.core import asks as _as
+
+            mine, state = self._missions_for(agent)
+            for m in mine:
+                mid = str(m["mission_id"])
+                if (state.get(mid) or {}).get("complete"):
+                    continue
+                for what in named:
+                    if _as.own_trial(self.agents_dir, mid, what, agent.id, task=task):
+                        logger.info(
+                            "Asked: %s's hands put a trial of the team's own into the live "
+                            "system: %s",
+                            agent.id,
+                            what[:160],
+                        )
+        except Exception:
+            logger.debug("could not keep own trials for %s", agent.id, exc_info=True)
 
     def _mission_stamp(self, agent: Agent, to: Any) -> str:
         """The observed mission state to append to a report leaving the
@@ -9996,6 +12550,12 @@ class Fabric:
 
         async def _run() -> None:
             try:
+                # Weighed before it is read: a proof found not so never
+                # reads as the end reached.
+                await self._weigh_proofs()
+            except Exception:
+                logger.exception("weighing the team's proofs failed")
+            try:
                 before = _ms.load_state(self.agents_dir)
                 after = await asyncio.to_thread(_ms.probe, self.agents_dir)
             except Exception:
@@ -10021,6 +12581,13 @@ class Fabric:
                 if entry.get("complete") and not (before.get(mid) or {}).get("complete"):
                     logger.info("Mission %s: end state reached", mid)
                     self._emit("mission.end_state_reached", mission_id=mid)
+            # Asked apart from the probe: the answers are pondered, minutes
+            # each, and the next look at the end state does not wait on them.
+            held: set[Any] = getattr(self, "_route_asks", None) or set()
+            self._route_asks = held
+            asking = asyncio.get_running_loop().create_task(self._ask_where_still())
+            held.add(asking)
+            asking.add_done_callback(held.discard)
 
         try:
             self._mission_probe_task = asyncio.get_running_loop().create_task(_run())
@@ -10718,6 +13285,107 @@ class Fabric:
             lines.append(f"- **{e.what}** — owed by {e.sender}; due {e.due_at} ({when}) — {tag}")
         return "\n".join(lines)
 
+    # A note left in an inbox that nobody read for this long is filed unread
+    # and counted, not delivered late as if it were news; and a few at a
+    # time, the newest first.
+    _NOTE_STALE_H = 3.0
+    _NOTES_AT_ONCE = 6
+
+    @staticmethod
+    def _parse_note(text: str, name: str) -> dict[str, str]:
+        """A note written as a file: who it is from and about, from the
+        lines at its head where it has them, and what it says."""
+        head: dict[str, str] = {}
+        body = text
+        lines = text.splitlines()
+        if lines and lines[0].strip() == "---":
+            for i, line in enumerate(lines[1:60], 1):
+                if line.strip() == "---":
+                    body = "\n".join(lines[i + 1 :])
+                    break
+                key, sep, value = line.partition(":")
+                if sep and key.strip() and len(key) <= 20:
+                    head[key.strip().lower()] = value.strip().strip("\"'")
+        subject = head.get("subject") or head.get("re") or ""
+        if not subject:
+            first = next((ln.strip("# ").strip() for ln in body.splitlines() if ln.strip()), "")
+            subject = first[:120] or name
+        return {"from": head.get("from", ""), "subject": subject, "text": body.strip()}
+
+    def _inbox_notes(self, agent: Agent, inbox: Path, read_dir: Path) -> list[dict]:
+        """Notes a colleague's work session, or a station, left in this
+        inbox as files of their own making, as messages.
+
+        Only mail the node delivered was ever read. Work sessions also
+        write a note straight into a colleague's inbox, and one lead's
+        station filed every delegation that way: 684 such notes lay unread
+        in five inboxes, among them a member's request that a colleague
+        publish the article he had just written (Mini-2, 7 Dec 2026)."""
+        try:
+            paths = sorted(
+                (p for p in inbox.glob("*.md") if p.is_file()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+        except OSError:
+            return []
+        if not paths:
+            return []
+        try:
+            cards = self._load_directory_cards()
+        except Exception:
+            cards = []
+        known: dict[str, str] = {}
+        for c in cards:
+            email = str(c.get("email") or "")
+            for key in (c.get("id"), c.get("first"), c.get("name")):
+                if key and email:
+                    known[str(key).strip().lower()] = email
+        now = time.time()
+        out: list[dict] = []
+        stale = 0
+        for p in paths:
+            try:
+                age_h = (now - p.stat().st_mtime) / 3600.0
+                fresh = age_h <= self._NOTE_STALE_H
+                if fresh and len(out) >= self._NOTES_AT_ONCE:
+                    continue  # the next look takes it
+                note = self._parse_note(p.read_text(encoding="utf-8", errors="replace"), p.name)
+                read_dir.mkdir(exist_ok=True)
+                p.rename(read_dir / p.name)
+            except OSError:
+                continue
+            if not fresh:
+                stale += 1
+                continue
+            said = note["from"]
+            who = re.sub(r"\(.*?\)", "", said).strip().lower()
+            sender = said if "@" in said else known.get(who) or known.get(who.split(" ")[0], "")
+            out.append(
+                {
+                    "from": sender or said or "a colleague's work session",
+                    "subject": f"{note['subject']} (a note left in your inbox; the whole of "
+                    f"it is in inbox/read/{p.name})",
+                    "text": note["text"][:4000],
+                }
+            )
+        if stale:
+            logger.info(
+                "Inbox: %d note(s) left for %s as files had gone unread for more than %.0fh "
+                "and are filed unread in inbox/read",
+                stale,
+                agent.id,
+                self._NOTE_STALE_H,
+            )
+        if out:
+            logger.info(
+                "Inbox: %s is shown %d note(s) left as files: %s",
+                agent.id,
+                len(out),
+                "; ".join(str(m["subject"])[:70] for m in out)[:300],
+            )
+        return out
+
     def _email_inbox_context(self, agent: Agent) -> str:
         """Read the agent's delivered email inbox and render it for the wake
         context, then move read mail aside so it surfaces only once.
@@ -10731,10 +13399,11 @@ class Fabric:
         if not inbox.is_dir():
             return ""
         files = sorted(p for p in inbox.glob("*.json") if p.is_file())
-        if not files:
-            return ""
         read_dir = inbox / "read"
-        items: list[dict] = []
+        # What a colleague's work session left here as a file of its own.
+        items: list[dict] = self._inbox_notes(agent, inbox, read_dir)
+        if not files and not items:
+            return ""
         for p in files:
             try:
                 items.append(json.loads(p.read_text(encoding="utf-8")))
@@ -11998,6 +14667,453 @@ class Fabric:
                 )
             except Exception:
                 logger.exception("Tripwire escalation failed for %s", agent.id)
+            # Failing on the same thing over and over is being blocked without
+            # saying so: the same question is asked.
+            try:
+                held: set[Any] = getattr(self, "_route_asks", None) or set()
+                self._route_asks = held
+                ask = asyncio.get_running_loop().create_task(
+                    self._with_another_route(agent, task.description, detail)
+                )
+                held.add(ask)
+                ask.add_done_callback(held.discard)
+            except RuntimeError:
+                pass  # no loop running: nothing to ask on
+
+    async def _weigh_proofs(self) -> None:
+        """Have a member who took no part weigh each proof the team has
+        finished: is the end so, or has its reading moved?"""
+        from datetime import UTC
+
+        from cortiva.core import missions as _ms
+        from cortiva.core import routes as _rt
+
+        for row in await asyncio.to_thread(_ms.unweighed, self.agents_dir):
+            m, cond, proof = row["mission"], row["condition"], row["proof"]
+            mid, cid = str(m["mission_id"]), str(cond["id"])
+            part = {str((proof.get("shown") or {}).get("by") or "").lower()}
+            part |= {
+                str(s.get("by") or "").lower()
+                for s in proof.get("seen") or []
+                if isinstance(s, dict)
+            }
+            team = [str(t).lower() for t in m.get("team") or [] if str(t).lower() in self.agents]
+            who = next((t for t in team if t not in part), None) or next(iter(team), None)
+            if who is None:
+                continue
+            try:
+                from cortiva.core import asks as _as
+
+                row["told"] = _as.for_hands(
+                    _as.of(self.agents_dir, mid), self._mission_setter(m)[0]
+                )
+            except Exception:
+                logger.debug("what was said since failed for a weighing", exc_info=True)
+            self._meter_model_call(self.agents[who], "weigh")
+            response = await self.consciousness.think(
+                agent_id=who,
+                context=_rt.SYSTEM,
+                prompt=_ms.weigh_prompt(row),
+                priority=Priority.HIGH,
+                max_tokens=8000,
+                metadata={"call_type": "weigh", "ponder": True},
+            )
+            so, why = _ms.parse_weigh(str(response.content or ""))
+            if so is None:
+                logger.info("Mission %s: %s gave no verdict weighing %s", mid, who, cid)
+                continue
+            _ms.record_weigh(self.agents_dir, mid, cid, so, why, who)
+            logger.info(
+                "Mission %s: %s weighed the team's proof of %s: %s (%s)",
+                mid,
+                who,
+                cid,
+                "so" if so else "NOT SO",
+                why[:300],
+            )
+            if so:
+                continue
+            # A proof refused is the moment to ask how the end is reached:
+            # the team is asked now, not after another half day of standing.
+            entry = _ms.load_state(self.agents_dir).get(mid) or {}
+            since = str(entry.get("first_checked_at") or "")
+            age = _ms._age(_ms._hours_between(since, datetime.now(UTC)))
+            owed: dict[tuple[str, str], dict[str, Any]] = getattr(self, "_asks_owed", None) or {}
+            self._asks_owed = owed
+            owed[(mid, cid)] = {
+                "mission_id": mid,
+                "title": str(m.get("title") or mid),
+                "condition": cid,
+                "describe": str(cond.get("describe") or cid),
+                "observed": f"the team's proof was weighed and found not so: {why[:240]}",
+                "not_met_for": age,
+                "still_for": age,
+                "still_hours": 24.0,
+                # The one who showed it first: they know the ground best.
+                "who": list(
+                    dict.fromkeys(
+                        w
+                        for w in (str((proof.get("shown") or {}).get("by") or "").lower(), *team)
+                        if w in self.agents
+                    )
+                ),
+            }
+
+    async def _ask_where_still(self) -> None:
+        """Put the two questions to the team where a mission has stood still.
+        Nobody has to say they are blocked: the system holds the fact."""
+
+        from cortiva.core import missions as _ms
+        from cortiva.core import routes as _rt
+
+        if getattr(self, "_asking_still", False):
+            return
+        self._asking_still = True
+        try:
+            owed: dict[tuple[str, str], dict[str, Any]] = getattr(self, "_asks_owed", None) or {}
+            self._asks_owed = owed
+            rows = {(r["mission_id"], r["condition"]): r for r in owed.values()}
+            for r in _ms.standing_still(self.agents_dir):
+                rows[(r["mission_id"], r["condition"])] = r
+            missions = {str(m["mission_id"]): m for m in _ms.load(self.agents_dir)}
+            for key, row in rows.items():
+                m = missions.get(row["mission_id"])
+                if m is None:
+                    owed.pop(key, None)
+                    continue
+                # Where the lead has laid out the way to the end, a team
+                # standing still is steered by the lead from what was found.
+                # Asked one by one for a bold idea instead, five members
+                # finished 565 new things to catch or fetch people in a
+                # fortnight and not one look at what was already there
+                # (Mini-2, 19 Nov to 3 Dec 2026).
+                from cortiva.core import stages as _st
+
+                if _st.of(self.agents_dir, row["mission_id"]) is not None:
+                    owed.pop(key, None)
+                    _ms.record_still_ask(
+                        self.agents_dir, row["mission_id"], row["condition"], row["who"]
+                    )
+                    self._stages_at = 0.0
+                    continue
+                # Nobody chooses a route before someone has looked at what
+                # the business already has.
+                page = _ms.have_note(self.agents_dir, m)[0]
+                if not page:
+                    owed[key] = row
+                    self._ask_to_look(m, row["who"])
+                    continue
+                # A page that lacks a heading is added to while the team
+                # goes on choosing; it does not hold them up.
+                lacking = _rt.missing_headings(page)
+                if lacking:
+                    self._ask_to_look(m, row["who"], lacking)
+                else:
+                    try:
+                        await self._ask_to_see(m)
+                    except Exception:
+                        logger.exception("asking what could be made seen failed")
+                owed.pop(key, None)
+                await self._ask_team_about(row)
+        finally:
+            self._asking_still = False
+
+    async def _ask_to_see(self, mission: dict[str, Any]) -> None:
+        """Ask the one who wrote the page what of the unknown the team could
+        make known, and give them that as work. Once for each page."""
+        import hashlib
+        import uuid
+
+        from cortiva.core import missions as _ms
+        from cortiva.core import routes as _rt
+
+        note, who, _when = _ms.have_note(self.agents_dir, mission)
+        agent = self.agents.get(who)
+        if not note or agent is None:
+            return
+        mid = str(mission["mission_id"])
+        seen: dict[str, str] = getattr(self, "_see_asked", None) or {}
+        self._see_asked = seen
+        stamp = hashlib.sha256(note.encode()).hexdigest()
+        if seen.get(mid) == stamp:
+            return
+        if agent.task_queue is None:
+            agent.task_queue = TaskQueue(tasks=[])
+        queue = agent.task_queue.tasks
+        if any(
+            (t.description or "").startswith(_rt.SEE_MARK)
+            and t.status in ("pending", "in_progress")
+            for t in queue
+        ):
+            return
+        seen[mid] = stamp
+        self._meter_model_call(agent, "route")
+        response = await self.consciousness.think(
+            agent_id=agent.id,
+            context=_rt.SYSTEM,
+            prompt=_rt.see_prompt(note),
+            priority=Priority.HIGH,
+            max_tokens=8000,
+            metadata={"call_type": "route", "ponder": True},
+        )
+        unknown, can, build = _rt.parse_see(str(response.content or ""))
+        if not unknown:
+            logger.info("Mission %s: %s finds nothing that matters unknown on the page", mid, who)
+            return
+        if not can or not build:
+            logger.info(
+                "Mission %s: %s says the team cannot make known '%s' with what it holds (%s)",
+                mid,
+                who,
+                unknown[:120],
+                build[:160],
+            )
+            return
+        text = _rt.see_text(unknown, build, str(_ms.have_path(self.agents_dir, who, mid)))
+        top = max((t.priority for t in queue), default=1)
+        queue.insert(0, Task(id=uuid.uuid4().hex[:12], description=text, priority=top))
+        logger.info(
+            "Mission %s: %s is to make seen what the page says is not known (%s): %s",
+            mid,
+            who,
+            unknown[:120],
+            build[:200],
+        )
+
+    def _own_acts(self, mission: dict[str, Any]) -> list[tuple[str, int, str]]:
+        """What the mission's team's own stations did in the last week."""
+        team = {str(t).lower() for t in mission.get("team") or []}
+        dirs = [a.directory for aid, a in sorted(self.agents.items()) if aid in team]
+        try:
+            return _factory.own_acts(dirs, since=time.time() - 7 * 86400)
+        except Exception:
+            logger.debug("could not read the team's own station runs", exc_info=True)
+            return []
+
+    def _ask_to_look(
+        self, mission: dict[str, Any], who: list[str], missing: tuple[str, ...] = ()
+    ) -> None:
+        """Have one member write down what the business already has. Asked of
+        the next member if the page is not there six hours on."""
+        import uuid
+
+        from cortiva.core import missions as _ms
+        from cortiva.core import routes as _rt
+
+        mid = str(mission["mission_id"])
+        asked: dict[str, tuple[float, int]] = getattr(self, "_look_asked", None) or {}
+        self._look_asked = asked
+        at, turn = asked.get(mid, (0.0, -1))
+        if time.time() - at < 6 * 3600:
+            return
+        able = [w for w in who if w in self.agents]
+        if not able:
+            return
+        turn += 1
+        member = able[turn % len(able)]
+        asked[mid] = (time.time(), turn)
+        agent = self.agents[member]
+        if agent.task_queue is None:
+            agent.task_queue = TaskQueue(tasks=[])
+        queue = agent.task_queue.tasks
+        text = _rt.look_text(
+            str(mission.get("title") or mid),
+            str(mission.get("intent") or ""),
+            str(_ms.have_path(self.agents_dir, member, mid)),
+            missing,
+            self._own_acts(mission),
+        )
+        if not any(
+            (t.description or "") == text and t.status in ("pending", "in_progress") for t in queue
+        ):
+            top = max((t.priority for t in queue), default=1)
+            queue.insert(0, Task(id=uuid.uuid4().hex[:12], description=text, priority=top))
+        logger.info(
+            "Mission %s: %s is asked to look at what the business already has, before "
+            "anyone chooses a route",
+            mid,
+            member,
+        )
+
+    async def _ask_team_about(self, row: dict[str, Any]) -> None:
+        """Put the two questions to each member named in ``row``."""
+        import json as _json
+
+        from cortiva.core import missions as _ms
+        from cortiva.core import routes as _rt
+
+        _ms.record_still_ask(self.agents_dir, row["mission_id"], row["condition"], row["who"])
+        named: list[str] = []
+        logger.info(
+            "Mission %s: condition %s not met for %s and nothing moved for %s; asking %s",
+            row["mission_id"],
+            row["condition"],
+            row["not_met_for"],
+            row["still_for"],
+            ", ".join(row["who"]) or "nobody (no one named on the team)",
+        )
+        for who in row["who"]:
+            agent = self.agents.get(who)
+            if agent is None:
+                continue
+            finished: list[str] = []
+            try:
+                floor = time.time() - float(row["still_hours"]) * 3600
+                ledger = self.agents_dir / who / self._DONE_LEDGER
+                for line in ledger.read_text(encoding="utf-8").splitlines():
+                    rec = _json.loads(line)
+                    if float(rec.get("at") or 0) >= floor:
+                        finished.append(str(rec.get("description") or "")[:90])
+            except (OSError, ValueError):
+                pass
+            task, wall = _rt.still_text(row, finished[-8:])
+            try:
+                await self._with_another_route(agent, task, wall, still=True, taken=named)
+            except Exception:
+                logger.exception("Asking %s about a mission standing still failed", who)
+
+    async def _with_another_route(
+        self,
+        agent: Agent,
+        task_desc: str,
+        obstacle: str,
+        *,
+        still: bool = False,
+        taken: list[str] | None = None,
+    ) -> str:
+        """Ask a member who cannot go on what the work was for and how else
+        to get there, queue their answer as their next task, and return what
+        they said was in the way with what they are doing meanwhile."""
+        import uuid
+
+        from cortiva.core import missions as _ms
+        from cortiva.core import routes as _rt
+
+        if not _rt.is_obstacle(obstacle) or task_desc.startswith(_rt.MARK):
+            return obstacle
+        # One ask per piece of work: the same wall told to three people is
+        # one wall.
+        asked: dict[tuple[str, str], float] = getattr(self, "_route_asked", None) or {}
+        self._route_asked = asked
+        key = (agent.id, task_desc[:120])
+        if time.time() - asked.get(key, 0.0) < 6 * 3600:
+            return obstacle
+        # A member already holding another route has one to take: thirty-eight
+        # were handed to one member in two days, and none was taken.
+        if not still and any(
+            (t.description or "").startswith(_rt.MARK) and t.status in ("pending", "in_progress")
+            for t in (agent.task_queue.tasks if agent.task_queue else [])
+        ):
+            return obstacle
+        asked[key] = time.time()
+        goal = standing = have = page = ""
+        try:
+            mine = _ms.for_agent(_ms.load(self.agents_dir), agent.id)
+            state = _ms.load_state(self.agents_dir)
+            goal = "\n".join(
+                f"- {m['title']}: {str(m.get('intent') or '').strip()} {_ms._why_line(m)}"
+                for m in mine
+            )
+            read: list[str] = []
+            for m in mine:
+                conds = (state.get(str(m["mission_id"])) or {}).get("conditions") or {}
+                for cond in m["end_state"]:
+                    seen = conds.get(str(cond["id"])) or {}
+                    if seen.get("met"):
+                        read.append(f"- reads as working: {str(cond['describe'])[:200]}")
+                    elif seen:
+                        read.append(
+                            f"- reads as not so: {str(cond['describe'])[:200]} "
+                            f"({str(seen.get('observed') or '')[:140]})"
+                        )
+            standing = "\n".join(read)
+            for m in mine:
+                note, by_whom, when = _ms.have_note(self.agents_dir, m)
+                if note:
+                    have = _rt.have_block(note, by_whom, when, self._own_acts(m))
+                    page = note
+                    break
+        except Exception:
+            logger.debug("no mission readings for %s", agent.id, exc_info=True)
+
+        async def _ask(prompt: str) -> str:
+            self._meter_model_call(agent, "route")
+            response = await self.consciousness.think(
+                agent_id=agent.id,
+                context=_rt.SYSTEM,
+                prompt=prompt,
+                priority=Priority.HIGH,
+                # Pondered, not answered: see the adapter's note on "ponder".
+                max_tokens=8000,
+                metadata={"call_type": "route", "ponder": True},
+            )
+            return str(response.content or "")
+
+        # First, what is it blocking; then, how else to that.
+        first = await _ask(_rt.what_prompt(task_desc, obstacle, standing, still=still, goal=goal))
+        closed, end, untouched = _rt.parse_what(first)
+        needs, by = _rt.parse_needs(first)
+        if not end:
+            logger.info("Route: %s could not say what is blocked by: %s", agent.id, obstacle[:120])
+            return obstacle
+        logger.info(
+            "Route: %s says what is blocked is one route (%s) to: %s; it needs: %s",
+            agent.id,
+            closed[:100],
+            end[:120],
+            f"{needs[:140]} (by: {by[:60] or 'the team'})" if needs else "(not said)",
+        )
+        # Where the end needs someone outside the team to act, the question
+        # is how to bring that about, not how else to build it.
+        how = (
+            _rt.reach_prompt(needs, by, goal, taken, have)
+            if by
+            else _rt.prompt(end, closed or obstacle, untouched, goal, taken, needs, have)
+        )
+        route, bold = _rt.parse(await _ask(how))
+        if by:
+            end = needs
+        # A place to start that needs what nobody on the team holds is
+        # declined when its turn comes. Checked now, against the page, it is
+        # kept as a bolder idea and the member names what they can do today.
+        if route and page:
+            held, missing, instead = _rt.parse_held(await _ask(_rt.held_prompt(route, page)))
+            if held is False:
+                logger.info(
+                    "Route: %s's place to start needs what the team does not hold (%s): %s",
+                    agent.id,
+                    missing[:140] or "not said",
+                    route[:140],
+                )
+                lacking = f" It needs: {missing}." if missing else ""
+                bold = [f"{route}{lacking}"[:400], *bold][:3]
+                route = instead
+        if taken is not None and route:
+            taken.append(route)
+        if agent.task_queue is None:
+            agent.task_queue = TaskQueue(tasks=[])
+        queue = agent.task_queue.tasks
+        open_now = {t.description or "" for t in queue if t.status in ("pending", "in_progress")}
+        # The queue works the highest number first: the place to start goes
+        # ahead of whatever was next, the bolder ideas behind it.
+        top = max((t.priority for t in queue), default=1)
+        low = min((t.priority for t in queue), default=1)
+        for idea in bold:
+            if self._kept_for_later(agent, idea):
+                logger.info("Route: %s's bolder idea is kept for later: %s", agent.id, idea[:160])
+                continue
+            text = _rt.bold_text(idea, end)
+            if text not in open_now:
+                queue.append(Task(id=uuid.uuid4().hex[:12], description=text, priority=low))
+            logger.info("Route: %s has a bolder idea for '%s': %s", agent.id, end[:80], idea[:160])
+        if not route:
+            logger.info("Route: %s named nowhere to start past: %s", agent.id, obstacle[:120])
+            return f"{obstacle}\n\n{_rt.meanwhile('', end, bold)}"
+        text = _rt.task_text(route, end, task_desc, still=still)
+        if text not in open_now:
+            queue.insert(0, Task(id=uuid.uuid4().hex[:12], description=text, priority=top))
+        logger.info("Route: %s takes another way to '%s': %s", agent.id, end[:80], route[:160])
+        return f"{obstacle}\n\n{_rt.meanwhile(route, end, bold)}"
 
     def _route_escalation(self, agent: Agent, task_desc: str, escalation: str) -> None:
         """Send a blocked agent's escalation to a human who can act on it.
@@ -12432,6 +15548,12 @@ class Fabric:
         floor_ctx = self._factory_context(agent)
         if floor_ctx:
             context = context + "\n\n---\n\n" + floor_ctx
+        known_ctx = self._known_work_context(agent)
+        if known_ctx:
+            context = context + "\n\n---\n\n" + known_ctx
+        stages_ctx = self._stages_context(agent)
+        if stages_ctx:
+            context = context + "\n\n---\n\n" + stages_ctx
 
         # A due founder brief keeps confronting the org head on reassess too —
         # it self-resolves only when the brief is actually sent.
@@ -12516,12 +15638,12 @@ class Fabric:
                     "status, a task that isn't actually blocked, or something "
                     "you've already handled — no real blocker means no "
                     "escalation. A genuine block must not sit as a dead exception; "
-                    "a non-block must not become noise in someone's inbox. And "
-                    "TEST a blocker before you escalate or work around it: check "
-                    "the live capability check above, or just try the real action "
-                    "once. A workaround that avoids the blocked thing keeps you "
-                    "blocked — most 'blockers' you've assumed for a while are "
-                    "already cleared.\n\n"
+                    "a non-block must not become noise in someone's inbox. Test "
+                    "a blocker before you act on it: try the real action once. "
+                    "A route being closed is not the end being out of reach: when "
+                    "the answer is no, or does not come in time, ask what the work "
+                    "was for and take another way to it, cruder if need be, and "
+                    "say that you did.\n\n"
                     "Output ONLY the updated checklist of remaining + new tasks."
                 )
             self._meter_model_call(agent, "replan")
@@ -12611,6 +15733,9 @@ class Fabric:
         # Observe mission end states off the loop; a wake only reads the file.
         self._kick_mission_probe()
         self._kick_measure_probe()
+        self._kick_picture_collect()
+        self._kick_watcher()
+        self._kick_stages()
         self._kick_allhands()
 
         # Process scheduled actions
@@ -12750,7 +15875,23 @@ class Fabric:
             # Pre-cycle resource check
             ts = self.timesheet_manager.get(aid)
             hours = ts.today().total_hours
+            was = self.resource_guard.stopped(aid)
             blocked = self.resource_guard.pre_cycle_check(aid, hours_today=hours)
+            stop = self.resource_guard.stopped(aid)
+            if stop is not None and was is None and stop[2]:
+                logger.warning(
+                    "Stopped: every cycle of %s is refused from now until someone puts it "
+                    "right: %s",
+                    aid,
+                    stop[1],
+                )
+            elif was is not None and stop is None and was[2]:
+                logger.warning(
+                    "Stopped: %s works again, after %.1f hours refused (%s)",
+                    aid,
+                    (time.time() - was[0]) / 3600.0,
+                    was[1],
+                )
             if blocked:
                 logger.info("Cycle blocked for %s: %s", aid, blocked)
                 self._emit("resource.blocked", agent_id=aid, reason=blocked)
@@ -13334,6 +16475,9 @@ class Fabric:
         server.register("memory.identity", self._ipc_memory_identity)
         server.register("measure.declare", self._ipc_measure_declare)
         server.register("measure.list", self._ipc_measure_list)
+        server.register("measure.looked", self._ipc_measure_looked)
+        server.register("stage.list", self._ipc_stage_list)
+        server.register("stage.found", self._ipc_stage_found)
         server.register("mission.prove", self._ipc_mission_prove)
         server.register("mission.witness", self._ipc_mission_witness)
         server.register("mission.list", self._ipc_mission_list)
@@ -13437,6 +16581,10 @@ class Fabric:
 
         # Register local node
         self.discover_agents()
+        try:
+            self._redeliver_chat_left_for_a_name()
+        except Exception:
+            logger.debug("could not redeliver chat left for a name", exc_info=True)
         self._load_persisted_schedules()
         self._reconcile_orphaned_sessions()
         local_node = ClusterNode(

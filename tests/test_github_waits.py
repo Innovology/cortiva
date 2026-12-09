@@ -140,9 +140,11 @@ async def test_the_step_owed_is_placed_by_the_system_and_goes_to_a_work_session(
 ) -> None:
     f, agent = _rig(tmp_path, monkeypatch, [_AGAIN])
     assert await f._place_what_github_waits_for(agent) is True
-    last = agent.task_queue.tasks[-1]
-    assert last.status == "pending" and "o/r#346" in last.description
-    assert f._is_terminal_task(last.description)
+    # A colleague's work waits on this look: it is at the head, not behind what she has.
+    first = agent.task_queue.tasks[0]
+    assert first.status == "pending" and "o/r#346" in first.description
+    assert "- [ ] **[CRITICAL]** o/r#346" in agent.read_identity("plan")
+    assert f._is_terminal_task(first.description)
     # Already open on the checklist: nothing is added beside it.
     n = len(agent.task_queue.tasks)
     assert await f._place_what_github_waits_for(agent) is False
@@ -155,7 +157,7 @@ async def test_ticked_while_github_still_shows_it_owed_it_is_opened_again_within
 ) -> None:
     f, agent = _rig(tmp_path, monkeypatch, [_AGAIN])
     await f._place_what_github_waits_for(agent)
-    item = agent.task_queue.tasks[-1]
+    item = next(t for t in agent.task_queue.tasks if "o/r#346" in t.description)
     item.status = "done"
     assert await f._place_what_github_waits_for(agent) is False  # placed minutes ago
     f._github_placed["cto"].clear()  # an hour later
@@ -170,7 +172,7 @@ async def test_a_clear_checklist_takes_what_github_waits_for_before_the_model_is
 ) -> None:
     f, agent = _rig(tmp_path, monkeypatch, [_AGAIN])
     await f._replan_light(agent, [], idle=True)
-    assert "o/r#346" in agent.task_queue.tasks[-1].description
+    assert any("o/r#346" in t.description and t.status == "pending" for t in agent.task_queue.tasks)
 
 
 def test_the_reviewer_who_lands_a_colleagues_pull_request_keeps_the_task(
@@ -321,3 +323,151 @@ async def test_a_step_owed_for_hours_goes_to_the_head_even_when_the_checklist_is
     assert await f._place_what_github_waits_for(agent, leading=False) is True
     assert "o/r#346" in agent.task_queue.tasks[0].description
     assert "- [ ] **[CRITICAL]** o/r#346" in agent.read_identity("plan")
+
+
+@pytest.mark.asyncio
+async def test_a_review_left_at_the_foot_of_the_list_is_moved_to_the_head(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Mini-2, 9 Dec 2026: five reviews sat at the foot of the list of the one
+    member whose approval every merge needs, behind errands that came later."""
+    review = {
+        **_AGAIN,
+        "key": "o/r#509:review",
+        "kind": "review",
+        "number": 509,
+        "item": "o/r#509 (amara's: bold home page hero) waits for your review: review it on "
+        "GitHub and approve it or ask for changes",
+    }
+    f, agent = _rig(tmp_path, monkeypatch, [review])
+    agent.task_queue = TaskQueue(
+        tasks=[
+            Task(id="a", description="Rotate the access token by tonight", priority=2),
+            Task(id="b", description="Write up the hygiene proposal", priority=2),
+            Task(id="c", description=review["item"]),
+        ]
+    )
+    f._write_plan(agent)
+    assert await f._place_what_github_waits_for(agent, leading=False) is True
+    assert "o/r#509" in agent.task_queue.tasks[0].description
+    assert len([t for t in agent.task_queue.tasks if "o/r#509" in t.description]) == 1
+    # Once: at the head already, it is left where it is.
+    assert await f._place_what_github_waits_for(agent, leading=False) is False
+    # Her own failing checks, owed for minutes, wait their turn at the foot as before.
+    checks = {
+        **_AGAIN,
+        "key": "o/r#436:checks",
+        "kind": "checks",
+        "number": 436,
+        "item": "o/r#436 is yours and cannot land while its checks fail on GitHub (AC Lint): "
+        "repair them and push",
+    }
+    monkeypatch.setattr(ledger, "waiting_on", lambda token, **kw: [checks])
+    monkeypatch.setattr(ledger, "hours_since", lambda stamp: 0.2)
+    f._github_seen.clear()
+    assert await f._place_what_github_waits_for(agent, leading=False) is True
+    assert "o/r#436" in agent.task_queue.tasks[-1].description
+
+
+@pytest.mark.asyncio
+async def test_the_review_that_has_waited_longest_is_taken_next_wherever_it_stands(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Mini-2, 9 Dec 2026: at the head of the list, the home page's review was
+    passed by four newer urgent items and waited eighty minutes."""
+
+    def review(number: int, since: str) -> dict:
+        return {
+            **_AGAIN,
+            "key": f"o/r#{number}:review",
+            "kind": "review",
+            "number": number,
+            "since": since,
+            "item": f"o/r#{number} (amara's: change {number}) waits for your review: review it "
+            "on GitHub and approve it or ask for changes",
+        }
+
+    older, newer = review(509, "2026-12-09T14:59:00Z"), review(515, "2026-12-09T18:22:00Z")
+    checks = {**_AGAIN, "key": "o/r#436:checks", "kind": "checks", "item": "o/r#436 is yours"}
+    f, agent = _rig(tmp_path, monkeypatch, [newer, checks, older])
+    # Nothing read from GitHub yet: her list is taken in its own order.
+    assert f._longest_owed_review(agent) is None
+    agent.task_queue = TaskQueue(
+        tasks=[
+            Task(id="a", description="Dismiss the old review on 480", priority=2),
+            Task(id="b", description=newer["item"], priority=2),
+            Task(id="c", description="Resolve the conflict on 436", priority=2),
+            Task(id="d", description=older["item"]),
+            Task(id="e", description="o/r#436 is yours"),
+        ]
+    )
+    assert await f._github_waiting(agent) is not None
+    taken = f._longest_owed_review(agent)
+    assert taken is not None and "o/r#509" in taken.description
+    # Taken up, the next longest is next; her own repairs are not reviews.
+    taken.status = "in_progress"
+    assert "o/r#515" in f._longest_owed_review(agent).description
+    agent.task_queue.tasks[1].status = "done"
+    assert f._longest_owed_review(agent) is None
+    assert agent.next_task().description == "Dismiss the old review on 480"
+    # Her own change, approved and green, is finished work too: landing it comes first.
+    land = {
+        **_AGAIN,
+        "key": "o/r#520:merge",
+        "kind": "merge",
+        "number": 520,
+        "since": "2026-12-09T20:56:00Z",
+        "item": "o/r#520 is yours, approved and green: merge it on GitHub",
+    }
+    monkeypatch.setattr(ledger, "waiting_on", lambda token, **kw: [land])
+    f._github_seen.clear()
+    assert await f._place_what_github_waits_for(agent, leading=False) is True
+    assert "o/r#520" in agent.task_queue.tasks[0].description
+    assert "o/r#520" in f._longest_owed_review(agent).description
+
+
+def test_a_member_of_the_team_asked_to_review_is_asked(monkeypatch):
+    def _get(url, token, timeout):
+        if url.endswith("/pulls/370"):
+            return {
+                "requested_reviewers": [],
+                "requested_teams": [
+                    {"slug": "product", "members_url": "https://api.test/team/9/members{/member}"}
+                ],
+            }
+        if url.endswith("/reviews?per_page=100"):
+            return [{"user": {"login": "samantha"}, "state": "APPROVED"}]
+        if url == "https://api.test/team/9/members?per_page=100":
+            return [{"login": "yuki"}, {"login": "jess"}]
+        raise AssertionError(url)
+
+    monkeypatch.setattr(grounding, "_github_get", _get)
+    assert ledger.involved("o/r", 370, "Yuki", "t") is True
+    assert ledger.involved("o/r", 370, "andre", "t") is False
+
+
+def test_an_approved_pull_request_github_still_holds_waits_on_the_one_it_is_held_for():
+    pull = {
+        "repo": "o/r",
+        "number": 370,
+        "title": "content",
+        "author": "amara",
+        "draft": False,
+        "state": "open",
+        "merged": False,
+        "reviewers": ["samantha"],
+        "requested": ["yuki"],
+        "mergeable_state": "blocked",
+        "decisions": {"samantha": ("APPROVED", "2026-11-23T13:15:29Z")},
+        "pushed": "2026-11-23T12:32:32Z",
+        "failing": [],
+        "running": False,
+    }
+    step = ledger.owed(pull, "yuki")
+    assert step is not None and step[0] == "review" and "on GitHub" in step[1]
+    # Where nothing holds it, one review of the head is enough.
+    assert ledger.owed({**pull, "mergeable_state": "clean"}, "yuki") is None
+    # A colleague who asked for changes has handed it back to the author.
+    changes = {"samantha": ("CHANGES_REQUESTED", "2026-11-23T13:15:29Z")}
+    assert ledger.owed({**pull, "decisions": changes}, "yuki") is None
+    assert ledger.owed(pull, "andre") is None
