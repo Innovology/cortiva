@@ -6713,6 +6713,13 @@ class Fabric:
         if seen and now - seen[0] < self._REF_CACHE_TTL_S:
             repos = list((seen[1] or {}).get("repos") or [])
         login = ""
+        # The repositories her plan names outright.
+        at_work = {
+            m.group("repo")
+            for task in agent.task_queue.tasks
+            for m in self._TASK_REF_RE.finditer(task.description or "")
+            if m.group("repo")
+        }
 
         def _ended(found: dict[str, Any], where: str) -> str:
             how = "was merged" if found.get("merged") else "was closed without merging"
@@ -6742,13 +6749,15 @@ class Fabric:
                 if not known:
                     continue
                 if len(found_in) > 1:
-                    # A bare number found in several places is hers in one of them.
+                    # A bare number found in several places is the one she opened,
+                    # or else the one where the rest of her plan is at work.
                     login = login or (github_login(token) or "").lower()
-                    found_in = [
+                    hers = [
                         (r, got)
                         for r, got in found_in
                         if login and str(got.get("author") or "").lower() == login
                     ]
+                    found_in = hers or [(r, got) for r, got in found_in if r in at_work]
                 if len(found_in) != 1 or str(found_in[0][1].get("state")) != "closed":
                     return []
                 ended.append(_ended(found_in[0][1], f"{found_in[0][0]}#{num}"))

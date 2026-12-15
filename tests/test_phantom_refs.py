@@ -184,6 +184,45 @@ def test_the_settled_pass_reads_behind_the_loop_and_once(tmp_path, monkeypatch) 
     assert fabric._strike_settled_refs(agent) == 0 and len(reads) == 10
 
 
+def test_a_bare_number_in_two_places_is_read_where_her_plan_is_at_work(
+    tmp_path, monkeypatch
+) -> None:
+    fabric, agent, _ = _rig(tmp_path, monkeypatch)
+    site, other = "Innovology/innovology.io", "Innovology/cortiva"
+    done = {"state": "closed", "merged": True, "author": "yuki-innovology", "title": "t"}
+    known = {
+        (site, "472"): {**done, "closed_at": "2026-12-10T07:32:00Z"},
+        (other, "472"): {**done, "state": "open", "merged": False, "closed_at": ""},
+        (site, "301"): {**done, "closed_at": "2026-12-01T07:00:00Z"},
+        (other, "301"): {**done, "state": "open", "merged": False, "closed_at": ""},
+    }
+
+    def _read(ref, token, timeout=8.0):
+        hit = known.get((f"{ref['owner']}/{ref['repo']}", str(ref["number"])))
+        if not hit:
+            return {**ref, "status": "unreadable", "reason": "404"}
+        return {**ref, "status": "read", "kind": "pull request", **hit}
+
+    monkeypatch.setattr(grounding, "read_github_ref", _read)
+
+    def _passes(lines: list[str]) -> list[str]:
+        agent.task_queue = TaskQueue(
+            tasks=[Task(id=f"t{i}", description=d, status="pending") for i, d in enumerate(lines)]
+        )
+        for _ in range(3):
+            fabric._strike_settled_refs(agent)
+            fabric._ref_reader.join(10)
+        return [t.status for t in agent.task_queue.tasks]
+
+    # Somebody else opened both #472s. Her plan is at work in one repository: it is that one.
+    assert _passes(["Approve PR #472 for sign-off", f"{site}#999 waits on your review"]) == [
+        "skipped",
+        "pending",
+    ]
+    # Nothing in her plan says where: it cannot be placed, and it stands.
+    assert _passes(["Approve PR #301 for sign-off"]) == ["pending"]
+
+
 def test_references_are_read_once_an_hour(tmp_path, monkeypatch) -> None:
     fabric, agent, reads = _rig(tmp_path, monkeypatch)
     agent.task_queue = TaskQueue(tasks=[Task(id="a", description="Land PR #48")])
