@@ -115,6 +115,9 @@ def test_a_task_about_pull_requests_already_merged_or_closed_is_struck(
         "Review the revenue reading now that PR #580 is merged",
         "Review PR #999 for the new hero",
         "Write the weekly article on AI governance",
+        "Send the outreach, but only after PR #490 merges",
+        'Another route to the same end: write to 50 founders. (The first way, "Review and '
+        'merge PR #490 to fix the form", is waiting on someone else; this does not wait.)',
     ]
     agent.task_queue = TaskQueue(
         tasks=[Task(id=f"t{i}", description=d, status="pending") for i, d in enumerate(lines)]
@@ -122,7 +125,7 @@ def test_a_task_about_pull_requests_already_merged_or_closed_is_struck(
 
     assert fabric._strike_settled_refs(agent) == 3
     tasks = agent.task_queue.tasks
-    assert [t.status for t in tasks] == ["skipped"] * 3 + ["pending"] * 6
+    assert [t.status for t in tasks] == ["skipped"] * 3 + ["pending"] * 8
     # What ended, and when, is said where the mind will read it.
     assert f"*(struck: {site}#490 was merged on 8 Dec: nothing is left to do there)*" in (
         tasks[0].description
@@ -131,7 +134,8 @@ def test_a_task_about_pull_requests_already_merged_or_closed_is_struck(
         tasks[1].description
     )
     # One still open, a number it could not place, a task that starts from the merge
-    # or would undo the close, one it cannot read, and one that names none: all stand.
+    # or would undo the close, one it cannot read, one that names none, and one that
+    # only quotes another task: all stand.
     assert all("struck" not in t.description for t in tasks[3:])
     # Struck once: the pass does not go over its own work.
     assert fabric._strike_settled_refs(agent) == 0

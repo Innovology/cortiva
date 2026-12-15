@@ -6600,16 +6600,19 @@ class Fabric:
     # A task that starts from the merge, or would undo the close, is not settled by it.
     _STARTS_FROM_SETTLED = re.compile(
         r"\b(re-?open\w*|re-?creat\w*|supersed\w*|replac\w*|revert\w*|follow[- ]?up|"
-        r"(?:now that|after|once|since|because)\b[^.;]{0,80}\b"
-        r"(?:merged|landed|closed|shipped|deployed))\b",
+        r"(?:now that|after|once|since|because|when|until)\b[^.;]{0,80}\b"
+        r"(?:merg|land|clos|ship|deploy)\w*)\b",
         re.IGNORECASE,
     )
+    # Another task quoted inside this one is not what this one asks for.
+    _QUOTED_RE = re.compile(r"\"[^\"]{0,600}\"|\u201c[^\u201d]{0,600}\u201d")
     # Several named at once: "PRs #472, #480 and #481".
     _LISTED_REF_RE = re.compile(
         r"(?:\b(?:PRs|pull requests|issues)\s*#?|(?:,|&|\band)\s*#)(?P<num>\d{1,6})\b",
         re.IGNORECASE,
     )
     _SETTLED_REFS_MAX = 8
+    _REF_OVER_TTL_S = 86400.0
 
     def _strike_settled_refs(self, agent: Agent) -> int:
         """Strike, at plan time, a pending task that asks for something to be
@@ -6635,15 +6638,14 @@ class Fabric:
             read_github_ref,
         )
 
-        pending = [
-            t
-            for t in agent.task_queue.tasks
-            if t.status == "pending"
-            and not self._already_struck(t)
-            and self._ACTS_ON_PULL.search(t.description or "")
-            and not self._STARTS_FROM_SETTLED.search(t.description or "")
-        ]
-        if not pending:
+        asked: list[tuple[Any, str]] = []
+        for t in agent.task_queue.tasks:
+            if t.status != "pending" or self._already_struck(t):
+                continue
+            said = self._QUOTED_RE.sub(" ", t.description or "")
+            if self._ACTS_ON_PULL.search(said) and not self._STARTS_FROM_SETTLED.search(said):
+                asked.append((t, said))
+        if not asked:
             return 0
         token = agent_github_token(agent.directory)
         if not token:
@@ -6671,8 +6673,11 @@ class Fabric:
         def _resolve(repo: str, num: str) -> dict[str, Any] | None:
             key = f"{repo}#{num}"
             hit = cache.get(key)
-            if hit and now - hit[0] < self._REF_CACHE_TTL_S:
-                return hit[1]
+            if hit:
+                # What is closed, or is not there, is not asked about every hour.
+                over = hit[1] is None or str(hit[1].get("state")) == "closed"
+                if now - hit[0] < (self._REF_OVER_TTL_S if over else self._REF_CACHE_TTL_S):
+                    return hit[1]
             owner, name = repo.split("/", 1)
             ref = read_github_ref({"owner": owner, "repo": name, "number": num}, token)
             out = ref if ref.get("status") == "read" else None
@@ -6688,8 +6693,7 @@ class Fabric:
             return f"{where} {how} on {day.day} {day.strftime('%b')}"
 
         struck = 0
-        for t in pending:
-            text = t.description or ""
+        for t, text in asked:
             refs: list[tuple[str | None, str]] = []
             for m in GITHUB_REF_RE.finditer(text):
                 refs.append((f"{m.group('owner')}/{m.group('repo')}", m.group("number")))
