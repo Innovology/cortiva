@@ -109,6 +109,9 @@ def test_checks_are_given_to_members_and_each_becomes_work() -> None:
     assert task[:60] != st.check_text(record, 2, 2, "Lena")[:60]
     assert "cortiva stage found --mission m-1 --stage 2 --check 1" in task
     assert "Change nothing and enter nothing" in task
+    # What is named to put right is the member's own work, to be done now.
+    assert "what you will now put right yourself" in task
+    assert "not what someone else must do, and not what can only be done once they have" in task
 
 
 def test_what_a_member_found_is_recorded_and_faults_become_their_work(tmp_path: Path) -> None:
@@ -140,6 +143,11 @@ def test_what_a_member_found_is_recorded_and_faults_become_their_work(tmp_path: 
     assert st.fix_text(kept, 2, 1, fixes[1]).startswith(
         "Put in order 2.1: merge the 12 duplicate suppliers."
     )
+    # The harm is shown before anything is changed, and what works is not taken away.
+    mend = st.fix_text(kept, 2, 1, fixes[1])
+    assert "Before you change anything, show the fault doing harm" in mend
+    assert "If nobody is, record that and change nothing" in mend
+    assert mend.index("show the fault doing harm") < mend.index("put it right on the real thing")
 
     # What was seen has to be said; a verdict alone is not a finding.
     assert not st.record_found(tmp_path, "m-1", 2, 1, "ana", order="in-order", found="fine")[0]

@@ -687,7 +687,17 @@ def set_aside(
 
 
 def check_text(record: dict[str, Any], n: int, k: int, lead_name: str = "") -> str:
-    """The task that has a member make one check."""
+    """The task that has a member make one check.
+
+    What goes under --fix is the member's own work, to be done now. Asked
+    for "what should be put right", a CTO's hands listed what only the
+    mission's setter could do and what could only follow it ("set the two
+    keys", "once the keys are set, re-read"), and each line was made into a
+    session of its own that looked and left: 11 of her 14 such sessions in
+    an afternoon used two tools or fewer. Put the same check and the same
+    readings, the frontier model named something to do "after the
+    redeploy" twice in three as the task was worded, and not once in three
+    as it is worded now (Mini-2, 15 Dec 2026)."""
     stage = stage_of(record, n) or {}
     check = check_of(record, n, k) or {}
     asks = f" {lead_name} asks this of you." if lead_name else ""
@@ -707,23 +717,47 @@ def check_text(record: dict[str, Any], n: int, k: int, lead_name: str = "") -> s
         "Then record what you saw: "
         f"`cortiva stage found --mission {record.get('mission_id')} --stage {n} --check {k} "
         '--order <in-order|not-in-order|could-not-tell> --found "<what you saw, with '
-        'figures, and where each is from>" --fix "<what should be put right, the costliest '
-        'fault first; a semicolon between each>"`. Write only what you saw. Leave out '
-        "--fix where nothing needs putting right. A fault you name is yours to put right, "
-        "so name under --fix what your team can mend itself. What only someone else can do "
+        'figures, and where each is from>" --fix "<what you will now put right yourself, the '
+        'costliest fault first; a semicolon between each>"`. Write only what you saw. Leave '
+        "out --fix where there is nothing you can put right today. Each thing under --fix "
+        "becomes a piece of your own work at once, so it is something you can do now with "
+        "what your team holds: not what someone else must do, and not what can only be done "
+        "once they have. What only someone else can do "
         'or say yes to goes under `--needs "<who>: <what, and where it is>"`, with one '
-        "thing beside it under --fix that the team can do itself toward the same end."
+        "thing beside it under --fix that the team can do itself toward the same end: more "
+        "of what already works for the people the mission depends on, or a better version "
+        "of what is there."
     )
 
 
 def fix_text(record: dict[str, Any], n: int, k: int, fix: str) -> str:
-    """The task that has the member who found a fault put it right."""
+    """The task that has the member who found a fault put it right.
+
+    The harm is shown before anything is changed. A site took every post
+    with no spam check configured and told real ones from tests by what
+    they said. Its team held the unconfigured check as a fault on four
+    checks, asked the mission's setter for the keys more than a dozen
+    times, and its lead told him no real lead could be told apart until he
+    set them. Told to put the fault right, a member's hands wrote a change
+    that put "this form is temporarily unavailable" on all three live
+    forms. A colleague approved it and the product owner wrote that
+    visitors' payloads were being dropped. Given the same task read-only,
+    the frontier model designed that change twice in two as the task was
+    worded. With these sentences it followed a post through the code three
+    times in three, recorded that no visitor was blocked, changed nothing
+    and put the choice to the setter (Mini-2, 15 Dec 2026)."""
     stage = stage_of(record, n) or {}
     check = check_of(record, n, k) or {}
     return (
         f"{FIX_MARK} {n}.{k}: {fix}. You found this at stage {n} ({stage.get('name')}) of "
         f"'{record.get('title')}' when you checked \"{str(check.get('check'))[:160]}\". "
-        "Put it right on the real thing. When your part is done, look again the way you "
+        "Before you change anything, show the fault doing harm: follow one real case "
+        "through the thing as it runs today and say who is left worse off and where, from "
+        "what you see and not from what the check is called. If nobody is, record that and "
+        "change nothing: something that works for the people this mission depends on is "
+        "not taken away to make a fault show. Whether to take it away is for whoever set "
+        "the mission, with `--needs`. Otherwise put it right on the real thing. When your "
+        "part is done, look again the way you "
         "looked before and record what now reads differently: `cortiva stage found "
         f"--mission {record.get('mission_id')} --stage {n} --check {k} --order <in-order|"
         'not-in-order> --found "<what you see now>"`. If your part is done and it cannot '
@@ -1634,7 +1668,8 @@ def guide() -> str:
         'could-not-tell> --found "<what you saw, with figures and where each is from>" '
         '[--fix "<fault; fault>"] [--needs "<who>: <what they say yes to, and where it '
         'is>"]` records what you saw when you made a check. A fault you name under --fix '
-        "becomes your work to put right. What you have finished that cannot reach the real "
+        "becomes your work to put right at once, so name there what you can do now "
+        "yourself. What you have finished that cannot reach the real "
         "thing without someone else's yes goes under --needs: a teammate has it as their "
         "next work, someone outside the team is asked by your lead.\n"
         f"- {FINISH}"
