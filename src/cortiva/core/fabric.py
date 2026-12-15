@@ -345,6 +345,8 @@ class Fabric:
         self._cycles_in_flight = 0
         self._cycle_waiting_since: dict[str, float] = {}
         self._cycles_yielded: dict[str, int] = {}
+        # Beats in a row a member's finished session has waited without being taken up.
+        self._hands_beats: dict[str, int] = {}
         self.daily_consciousness_limit = daily_consciousness_limit
         self._running = False
         self._heartbeat_task: asyncio.Task | None = None
@@ -16035,12 +16037,60 @@ class Fabric:
                 )
 
         executing = [aid for aid, a in self.agents.items() if a.state == AgentState.EXECUTING]
-        # Longest-waiting first — the gather below starts tasks in this order.
-        executing.sort(key=lambda aid: self._cycle_waiting_since.get(aid, float("inf")))
+        # Whoever's hands have finished goes first: the work is done and only
+        # waits to be taken up. Then the longest-waiting. The gather below
+        # starts tasks in this order.
+        executing.sort(
+            key=lambda aid: (
+                not self.dev_sessions.has_completed(aid),
+                self._cycle_waiting_since.get(aid, float("inf")),
+            )
+        )
         coros = [_run_cycle(agent_id) for agent_id in executing]
         if coros:
             await asyncio.gather(*coros, return_exceptions=True)
         self.capacity_tracker.heartbeat_end()
+
+    # A member whose session has finished is seen to this soon after a beat,
+    # and for at most this many beats running before the clock is kept again.
+    _BEAT_SOON_S = 2.0
+    _BEAT_SOON_TRIES = 6
+
+    def _hands_waiting(self) -> bool:
+        """Whether an awake member's finished session waits to be taken up.
+        One whose finished work several beats in a row have not taken up
+        (stopped by the system, say) no longer hurries anyone."""
+        tries = self._hands_beats
+        waiting = False
+        for aid, agent in self.agents.items():
+            if agent.state == AgentState.EXECUTING and self.dev_sessions.has_completed(aid):
+                tries[aid] = tries.get(aid, 0) + 1
+                waiting = waiting or tries[aid] <= self._BEAT_SOON_TRIES
+            else:
+                tries.pop(aid, None)
+        return waiting
+
+    async def _pause_between_beats(self) -> None:
+        """Wait for the next beat, or less when finished work waits.
+
+        With one cycle admitted a beat and thirty seconds slept after each,
+        a member's turn came every four or five minutes whatever their
+        hands had done. Twelve work sessions took a median of 15 seconds
+        each and then waited a median of 210 to be recorded done: 3 minutes
+        of work and 39 of waiting, with the model idle for 44% of the time
+        (Mini-2, 15 Dec 2026)."""
+        finished = self.dev_sessions.finished
+        finished.clear()
+        if self._hands_waiting():
+            await asyncio.sleep(self._BEAT_SOON_S)
+            return
+        try:
+            await asyncio.wait_for(finished.wait(), timeout=self.heartbeat_interval)
+        except TimeoutError:
+            return
+        # A session finished while the fabric slept: a moment for what it
+        # leaves behind to settle, then the beat that takes it up.
+        await asyncio.sleep(min(self._BEAT_SOON_S, self.heartbeat_interval))
 
     async def _heartbeat_loop(self) -> None:
         """Continuous heartbeat loop."""
@@ -16049,7 +16099,7 @@ class Fabric:
                 await self.heartbeat()
             except Exception as e:
                 logger.error(f"Heartbeat error: {e}")
-            await asyncio.sleep(self.heartbeat_interval)
+            await self._pause_between_beats()
 
     # ----- IPC command handlers -----
 

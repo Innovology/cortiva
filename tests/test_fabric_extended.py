@@ -1741,6 +1741,91 @@ class TestCycleAdmission:
         await fabric.heartbeat()
         assert sorted(cons.served) == ["a1", "a2", "a3"]
 
+    def _finish_a_session(self, fabric: Fabric, aid: str) -> None:
+        from cortiva.core.dev_sessions import SessionResult
+
+        fabric._dev_sessions_enabled = True
+        fabric.dev_sessions._completed[aid].append(
+            SessionResult(agent_id=aid, task_id="t-1", ok=True, outcome="done", tools_used=2)
+        )
+        fabric.dev_sessions.finished.set()
+
+    @pytest.mark.asyncio
+    async def test_a_member_whose_hands_have_finished_goes_first(self, tmp_path: Path) -> None:
+        """Mini-2, 15 December 2026: twelve sessions worked a median of 15
+        seconds and then waited a median of 210 for their member's turn."""
+        fabric, cons = self._rig(tmp_path, concurrency=1)
+        cycled: list[str] = []
+        cycle = fabric.cycle
+
+        async def _cycle(agent_id: str, *args, **kwargs):
+            cycled.append(agent_id)
+            return await cycle(agent_id, *args, **kwargs)
+
+        fabric.cycle = _cycle
+        await fabric.heartbeat()
+        first = cycled[0]
+        waiting = sorted(set(fabric._cycle_waiting_since))
+        assert first not in waiting and len(waiting) == 2
+        # The one just served has a session finish; two others have waited longer.
+        self._finish_a_session(fabric, first)
+        del cycled[:]
+        await fabric.heartbeat()
+        assert cycled[0] == first
+        # It is taken up in that beat, and no longer goes ahead of anyone.
+        assert not fabric.dev_sessions.has_completed(first)
+        del cycled[:]
+        await fabric.heartbeat()
+        assert cycled[0] in waiting
+
+    @pytest.mark.asyncio
+    async def test_finished_work_is_not_kept_waiting_for_the_clock(self, tmp_path: Path) -> None:
+        import asyncio
+        import time
+
+        fabric, _cons = self._rig(tmp_path, concurrency=1)
+        fabric.heartbeat_interval = 30.0
+        fabric._BEAT_SOON_S = 0.01
+
+        # Nothing finished: the pause is the clock's (cut short here by the test).
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(fabric._pause_between_beats(), timeout=0.1)
+
+        # A session finishes while the fabric sleeps: the pause ends with it.
+        async def _later() -> None:
+            await asyncio.sleep(0.05)
+            self._finish_a_session(fabric, "a2")
+
+        started = time.monotonic()
+        waker = asyncio.ensure_future(_later())
+        await asyncio.wait_for(fabric._pause_between_beats(), timeout=5.0)
+        await waker
+        assert time.monotonic() - started < 2.0
+
+        # Finished and not yet taken up when a beat ends: the next comes soon.
+        started = time.monotonic()
+        await asyncio.wait_for(fabric._pause_between_beats(), timeout=5.0)
+        assert time.monotonic() - started < 1.0
+
+    @pytest.mark.asyncio
+    async def test_finished_work_nobody_can_take_up_does_not_hurry_the_beat_for_ever(
+        self, tmp_path: Path
+    ) -> None:
+        import asyncio
+
+        fabric, _cons = self._rig(tmp_path, concurrency=1)
+        fabric.heartbeat_interval = 30.0
+        fabric._BEAT_SOON_S = 0.0
+        self._finish_a_session(fabric, "a3")
+        # Beat after beat does not take it up (its member is stopped, say).
+        for _ in range(fabric._BEAT_SOON_TRIES):
+            await asyncio.wait_for(fabric._pause_between_beats(), timeout=1.0)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(fabric._pause_between_beats(), timeout=0.1)
+        # A member asleep does not hurry it either, and once taken up the count starts again.
+        fabric.dev_sessions.drain_completed("a3")
+        assert fabric._hands_waiting() is False and "a3" not in fabric._hands_beats
+
 
 class TestIdleLadder:
     """When the list is done, a person first brings forward what is not bound
