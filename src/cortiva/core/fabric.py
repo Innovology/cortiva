@@ -1163,6 +1163,7 @@ class Fabric:
         self._strike_non_tasks(agent)
         self._strike_tasks_for_inactive(agent)
         self._strike_phantom_refs(agent)
+        self._strike_settled_refs(agent)
         self._strike_under_standing_orders(agent)
         self._scaffold_stations_from_plan(agent)
         self._last_plan_ts[agent_id] = time.time()
@@ -6590,6 +6591,153 @@ class Fabric:
             )
         return struck
 
+    # What cannot be done to a pull request that is merged or closed.
+    _ACTS_ON_PULL = re.compile(
+        r"\b(review|re-?review|approve|re-?approve|sign[- ]?off|merge|land|ship|rebase|unblock|"
+        r"(?:fix\w*|repair\w*)\b[^.;]{0,60}\b(?:ci|checks?|lint))\b",
+        re.IGNORECASE,
+    )
+    # A task that starts from the merge, or would undo the close, is not settled by it.
+    _STARTS_FROM_SETTLED = re.compile(
+        r"\b(re-?open\w*|re-?creat\w*|supersed\w*|replac\w*|revert\w*|follow[- ]?up|"
+        r"(?:now that|after|once|since|because)\b[^.;]{0,80}\b"
+        r"(?:merged|landed|closed|shipped|deployed))\b",
+        re.IGNORECASE,
+    )
+    # Several named at once: "PRs #472, #480 and #481".
+    _LISTED_REF_RE = re.compile(
+        r"(?:\b(?:PRs|pull requests|issues)\s*#?|(?:,|&|\band)\s*#)(?P<num>\d{1,6})\b",
+        re.IGNORECASE,
+    )
+    _SETTLED_REFS_MAX = 8
+
+    def _strike_settled_refs(self, agent: Agent) -> int:
+        """Strike, at plan time, a pending task that asks for something to be
+        done to pull requests or issues that are all merged or closed
+        already. Asked of GitHub with the agent's own token, one read per
+        reference per hour, shared with the pass above. Returns how many
+        tasks were struck.
+
+        Nothing reconciled a plan with what had since landed. In one
+        afternoon 29 of a team's 98 work sessions, and 15 of 37 in one hour,
+        were sent to review, approve, merge or repair the checks of pull
+        requests merged or closed days before ("Repair failing CI checks on
+        PR #490", merged a week earlier, then four more like it in three
+        minutes). Each was a session that looked and left (Mini-2, 15 Dec
+        2026)."""
+        if agent.task_queue is None:
+            return 0
+        from cortiva.core.grounding import (
+            GITHUB_REF_RE,
+            _github_get,
+            agent_github_token,
+            github_login,
+            read_github_ref,
+        )
+
+        pending = [
+            t
+            for t in agent.task_queue.tasks
+            if t.status == "pending"
+            and not self._already_struck(t)
+            and self._ACTS_ON_PULL.search(t.description or "")
+            and not self._STARTS_FROM_SETTLED.search(t.description or "")
+        ]
+        if not pending:
+            return 0
+        token = agent_github_token(agent.directory)
+        if not token:
+            return 0
+        login = (github_login(token) or "").lower()
+        cache: dict[str, tuple[float, dict[str, Any] | None]] = getattr(self, "_ref_cache", {})
+        self._ref_cache = cache
+        now = time.monotonic()
+
+        def _repos() -> list[str]:
+            key = f"repos:{agent.id}"
+            hit = cache.get(key)
+            if hit and now - hit[0] < self._REF_CACHE_TTL_S:
+                return list((hit[1] or {}).get("repos") or [])
+            try:
+                data = _github_get(
+                    "https://api.github.com/user/repos?per_page=30&sort=pushed", token, 8.0
+                )
+                names = [str(r.get("full_name")) for r in data if r.get("full_name")][:8]
+            except Exception:
+                names = []
+            cache[key] = (now, {"repos": names})
+            return names
+
+        def _resolve(repo: str, num: str) -> dict[str, Any] | None:
+            key = f"{repo}#{num}"
+            hit = cache.get(key)
+            if hit and now - hit[0] < self._REF_CACHE_TTL_S:
+                return hit[1]
+            owner, name = repo.split("/", 1)
+            ref = read_github_ref({"owner": owner, "repo": name, "number": num}, token)
+            out = ref if ref.get("status") == "read" else None
+            cache[key] = (now, out)
+            return out
+
+        def _ended(found: dict[str, Any], where: str) -> str:
+            how = "was merged" if found.get("merged") else "was closed without merging"
+            try:
+                day = datetime.fromisoformat(str(found.get("closed_at")).replace("Z", "+00:00"))
+            except ValueError:
+                return f"{where} {how}"
+            return f"{where} {how} on {day.day} {day.strftime('%b')}"
+
+        struck = 0
+        for t in pending:
+            text = t.description or ""
+            refs: list[tuple[str | None, str]] = []
+            for m in GITHUB_REF_RE.finditer(text):
+                refs.append((f"{m.group('owner')}/{m.group('repo')}", m.group("number")))
+            for m in self._TASK_REF_RE.finditer(text):
+                refs.append((m.group("repo"), m.group("num")))
+            for m in self._LISTED_REF_RE.finditer(text):
+                refs.append((None, m.group("num")))
+            placed = {num for repo, num in refs if repo}
+            refs = [(repo, num) for repo, num in dict.fromkeys(refs) if repo or num not in placed]
+            if not refs or len(refs) > self._SETTLED_REFS_MAX:
+                continue
+            # A number it could not place may be the one still open.
+            if not set(re.findall(r"#(\d{2,6})\b", text)) <= {num for _, num in refs}:
+                continue
+            ended: list[str] = []
+            for repo, num in refs:
+                found_in = [
+                    (r, got)
+                    for r in ([repo] if repo else _repos())
+                    if (got := _resolve(r, num)) is not None
+                ]
+                if len(found_in) > 1:
+                    # A bare number found in several places is hers in one of them.
+                    found_in = [
+                        (r, got)
+                        for r, got in found_in
+                        if login and str(got.get("author") or "").lower() == login
+                    ]
+                if len(found_in) != 1 or str(found_in[0][1].get("state")) != "closed":
+                    ended = []
+                    break
+                ended.append(_ended(found_in[0][1], f"{found_in[0][0]}#{num}"))
+            if not ended:
+                continue
+            t.status = "skipped"
+            t.description = (
+                f"{t.description} *(struck: {'; '.join(ended)}: nothing is left to do there)*"
+            )
+            struck += 1
+        if struck:
+            self._write_plan(agent)
+            logger.info(
+                "Agent %s: %d planned task(s) struck — what they name is merged or closed already",
+                agent.id,
+                struck,
+            )
+        return struck
+
     def _strike_under_standing_orders(self, agent: Agent) -> int:
         """Strike, at plan time, any pending task a standing order covers —
         product, repo or topic scoped. The order was already in her context;
@@ -7221,6 +7369,7 @@ class Fabric:
             self._strike_non_tasks(agent)
             self._strike_tasks_for_inactive(agent)
             self._strike_phantom_refs(agent)
+            self._strike_settled_refs(agent)
             self._strike_under_standing_orders(agent)
             self._scaffold_stations_from_plan(agent)
             self._write_plan(agent)  # statuses pinned by update_plan reach plan.md
@@ -15960,6 +16109,7 @@ class Fabric:
             self._strike_non_tasks(agent)
             self._strike_tasks_for_inactive(agent)
             self._strike_phantom_refs(agent)
+            self._strike_settled_refs(agent)
             self._strike_under_standing_orders(agent)
             self._scaffold_stations_from_plan(agent)
             self._write_plan(agent)  # statuses pinned by update_plan reach plan.md

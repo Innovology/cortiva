@@ -83,6 +83,60 @@ def test_a_task_naming_someone_elses_or_a_nonexistent_pr_is_struck(tmp_path, mon
     assert by_id["e"].status == "pending"  # explicit repo, hers
 
 
+def test_a_task_about_pull_requests_already_merged_or_closed_is_struck(
+    tmp_path, monkeypatch
+) -> None:
+    fabric, agent, _ = _rig(tmp_path, monkeypatch)
+    site = "Innovology/innovology.io"
+    merged = {"state": "closed", "merged": True, "author": "samantha-innovology", "title": "t"}
+    known = {
+        (site, "490"): {**merged, "closed_at": "2026-12-08T14:54:00Z"},
+        (site, "481"): {**merged, "closed_at": "2026-12-09T22:18:00Z"},
+        (site, "580"): {**merged, "closed_at": "2026-12-12T10:00:00Z"},
+        (site, "472"): {**merged, "merged": False, "closed_at": "2026-12-10T07:32:00Z"},
+        (site, "584"): {**merged, "merged": False, "closed_at": "2026-12-12T19:12:00Z"},
+        (site, "575"): {**merged, "state": "open", "merged": False, "closed_at": ""},
+    }
+
+    def _read(ref, token, timeout=8.0):
+        hit = known.get((f"{ref['owner']}/{ref['repo']}", str(ref["number"])))
+        if not hit:
+            return {**ref, "status": "unreadable", "reason": "404"}
+        return {**ref, "status": "read", "kind": "pull request", **hit}
+
+    monkeypatch.setattr(grounding, "read_github_ref", _read)
+    lines = [
+        "Repair failing CI checks on PR #490 (ADR Lint, AC Lint)",
+        "Approve PM sign-off for PRs #472 and #481 by 17:00 UTC",
+        f"{site}#490 is yours and cannot land while its checks fail on GitHub",
+        "Review PR #575 and PR #490 before the stand-up",
+        "Review PR #490, then look at #575",
+        "Decide whether to reopen PR #584 and request an approval",
+        "Review the revenue reading now that PR #580 is merged",
+        "Review PR #999 for the new hero",
+        "Write the weekly article on AI governance",
+    ]
+    agent.task_queue = TaskQueue(
+        tasks=[Task(id=f"t{i}", description=d, status="pending") for i, d in enumerate(lines)]
+    )
+
+    assert fabric._strike_settled_refs(agent) == 3
+    tasks = agent.task_queue.tasks
+    assert [t.status for t in tasks] == ["skipped"] * 3 + ["pending"] * 6
+    # What ended, and when, is said where the mind will read it.
+    assert f"*(struck: {site}#490 was merged on 8 Dec: nothing is left to do there)*" in (
+        tasks[0].description
+    )
+    assert f"{site}#472 was closed without merging on 10 Dec; {site}#481 was merged on 9 Dec" in (
+        tasks[1].description
+    )
+    # One still open, a number it could not place, a task that starts from the merge
+    # or would undo the close, one it cannot read, and one that names none: all stand.
+    assert all("struck" not in t.description for t in tasks[3:])
+    # Struck once: the pass does not go over its own work.
+    assert fabric._strike_settled_refs(agent) == 0
+
+
 def test_references_are_read_once_an_hour(tmp_path, monkeypatch) -> None:
     fabric, agent, reads = _rig(tmp_path, monkeypatch)
     agent.task_queue = TaskQueue(tasks=[Task(id="a", description="Land PR #48")])

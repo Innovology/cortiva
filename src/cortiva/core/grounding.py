@@ -104,6 +104,7 @@ def read_github_ref(ref: dict[str, Any], token: str, timeout: float = 8.0) -> di
         kind="pull request" if data.get("pull_request") else "issue",
         author=str((data.get("user") or {}).get("login") or ""),
         created_at=str(data.get("created_at") or ""),
+        closed_at=str(data.get("closed_at") or ""),
         merged=bool(pr.get("merged_at")) if isinstance(pr, dict) else False,
     )
     return out
