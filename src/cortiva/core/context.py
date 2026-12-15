@@ -7,6 +7,7 @@ of the agent lifecycle: planning, execution, replanning, and reflection.
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import TYPE_CHECKING
 
@@ -77,6 +78,25 @@ def _one_line(text: object, limit: int = _DAY_ITEM_CHARS) -> str:
     """The first line of *text* that says anything, cut to *limit* characters."""
     line = next((ln.strip() for ln in str(text or "").splitlines() if ln.strip()), "")
     return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
+
+
+# Where one part of a context ends and the next begins: the rule the fabric
+# puts between blocks, or a heading of the first two levels.
+_PART = re.compile(r"\n\n---\n\n|\n(?=#{1,2} )")
+
+
+def makeup(context: str, top: int = 8) -> str:
+    """What a context is made of: how long it is, and its largest parts,
+    each named by its first line."""
+    parts = [part for part in _PART.split(str(context or "")) if part.strip()]
+    sized = sorted(((len(part), _one_line(part, 48)) for part in parts), reverse=True)
+    told = "; ".join(f"{size:,} {name}" for size, name in sized[:top])
+    said = f"{len(str(context or '')):,} characters in {len(parts)} parts"
+    if not sized:
+        return said
+    rest = sized[top:]
+    more = f"; the other {len(rest)} are {sum(size for size, _ in rest):,}" if rest else ""
+    return f"{said}. The largest: {told}{more}"
 
 
 def _newest(lines: list[str], limit: int = _DAY_ITEMS) -> str:

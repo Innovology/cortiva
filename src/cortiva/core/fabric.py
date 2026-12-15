@@ -36,7 +36,7 @@ from cortiva.core.balancer import ClusterMetrics, CommunicationTracker
 from cortiva.core.budget import ConsciousnessBudgetManager
 from cortiva.core.capacity import CapacityTracker
 from cortiva.core.cluster import Cluster, ClusterNode, move_agent
-from cortiva.core.context import ContextBuilder, _identity_to_context
+from cortiva.core.context import ContextBuilder, _identity_to_context, makeup
 from cortiva.core.credentials import load_agent_credentials
 from cortiva.core.delegation import DelegationManager
 from cortiva.core.discovery import NodeCapabilities
@@ -2359,6 +2359,7 @@ class Fabric:
         )
 
         self._meter_model_call(agent, "execute")
+        self._note_context(agent, "execute", context)
 
         response = await self.consciousness.think(
             agent_id=agent.id,
@@ -5388,6 +5389,22 @@ class Fabric:
             rows.append((mtime, f'- {when} email to {e.get("to", "?")} — "{e.get("subject", "")}"'))
         return [line for _, line in sorted(rows)][-20:]
 
+    _CONTEXT_NOTED_CHARS = 60_000
+
+    def _note_context(self, agent: Agent, kind: str, context: str) -> None:
+        """Say in the log what a long context is made of, part by part.
+
+        A context grows a block at a time and nothing says so. What a thought
+        read went from a median of 6,000 tokens to 28,000 in three weeks; a
+        member's "what next" was 140,000 characters, and the log of model
+        calls, which keeps a context's length and its first lines, could not
+        say of what (Mini-2, 15 Dec 2026)."""
+        try:
+            if len(context) >= self._CONTEXT_NOTED_CHARS:
+                logger.info("Context for %s (%s): %s", agent.id, kind, makeup(context))
+        except Exception:
+            logger.debug("could not size the context for %s", agent.id, exc_info=True)
+
     def _meter_model_call(self, agent: Agent, call_type: str) -> None:
         """Count one model ask for this agent today (today/model_calls.json).
         Every consciousness call funnels through here; the count is shown
@@ -7104,6 +7121,7 @@ class Fabric:
             before = sum(1 for t in queue_tasks if t.status == "pending")
             before_keys = {_task_key(t.description) for t in queue_tasks if t.status == "pending"}
             self._meter_model_call(agent, "replan")
+            self._note_context(agent, "replan", context)
             asked_at = time.monotonic()
             response = await self.consciousness.think(
                 agent_id=agent.id,
@@ -15737,6 +15755,7 @@ class Fabric:
                     "Output ONLY the updated checklist of remaining + new tasks."
                 )
             self._meter_model_call(agent, "replan")
+            self._note_context(agent, "replan", context)
             response = await self.consciousness.think(
                 agent_id=agent.id,
                 context=context,
