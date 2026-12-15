@@ -4210,12 +4210,7 @@ class Fabric:
         env_overrides.update(self._ensure_git_attribution(agent, cwd))
 
         session_file = cwd / ".claude_session"
-        resume_session: str | None = None
-        try:
-            prior = session_file.read_text(encoding="utf-8").strip()
-            resume_session = prior or None
-        except OSError:
-            resume_session = None
+        resume_session = self._session_to_carry_on(agent, cwd)
 
         if env_overrides:
             base_env = dict(envelope.env) if envelope.env is not None else dict(os.environ)
@@ -4286,6 +4281,68 @@ class Fabric:
     # ------------------------------------------------------------------
 
     _DEV_SESSION_TIMEOUT_S = 1800.0  # 30-min runaway backstop, NOT a work cap
+
+    # A member's session is carried on from one task to the next while what it
+    # carries is small. Every call a session makes reads its whole conversation
+    # again, so a session never renewed makes each call dearer than the last:
+    # in the week of 8 Dec 2026 two members' calls each carried a median of
+    # 465,000 tokens of earlier work (870,000 at the ninetieth percentile),
+    # re-reading was 72% of what the team used at the published prices, the
+    # model writing anything was 8%, and the week's allowance was gone on the
+    # fifth day. What a new session needs of the old is in its orders, its
+    # procedures and its memory, which every session is handed.
+    _SESSION_CARRY_MAX_TOKENS = 60_000
+    _SESSION_TAIL_BYTES = 512 * 1024
+
+    def _carried_tokens(self, cwd: Path, session_id: str) -> int | None:
+        """What the last call of session *session_id* read: its conversation so
+        far, in tokens. None when its record cannot be found or read."""
+        try:
+            records = list((cwd / ".claude" / "projects").glob(f"*/{session_id}.jsonl"))
+        except OSError:
+            return None
+        if not records:
+            return None
+        try:
+            with records[0].open("rb") as fh:
+                fh.seek(0, 2)
+                size = fh.tell()
+                fh.seek(max(0, size - self._SESSION_TAIL_BYTES))
+                tail = fh.read().decode("utf-8", "replace")
+        except OSError:
+            return None
+        for line in reversed(tail.splitlines()):
+            if '"usage"' not in line:
+                continue
+            try:
+                usage = (json.loads(line).get("message") or {}).get("usage") or {}
+            except (ValueError, AttributeError):
+                continue  # the first line of the tail may be cut in two
+            read = sum(
+                int(usage.get(k) or 0)
+                for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+            )
+            if read:
+                return read
+        return None
+
+    def _session_to_carry_on(self, agent: Agent, cwd: Path) -> str | None:
+        """The session the member's next task carries on, or None for a new one."""
+        try:
+            prior = (cwd / ".claude_session").read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        if not prior:
+            return None
+        carried = self._carried_tokens(cwd, prior)
+        if carried is not None and carried > self._SESSION_CARRY_MAX_TOKENS:
+            logger.info(
+                "Agent %s starts a new session: the last one carried %d tokens into every call",
+                agent.id,
+                carried,
+            )
+            return None
+        return prior
 
     def _dispatch_dev_session(self, agent: Agent, task: Task) -> bool:
         """Launch (or defer) a detached dev session for a terminal task.
@@ -4394,10 +4451,7 @@ class Fabric:
         creds.update(self._ensure_git_attribution(agent, cwd))
 
         session_file = cwd / ".claude_session"
-        try:
-            resume_session = session_file.read_text(encoding="utf-8").strip() or None
-        except OSError:
-            resume_session = None
+        resume_session = self._session_to_carry_on(agent, cwd)
 
         base_env = dict(envelope.env) if envelope.env is not None else dict(os.environ)
         env = {**base_env, **creds}
