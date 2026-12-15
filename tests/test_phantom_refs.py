@@ -123,7 +123,14 @@ def test_a_task_about_pull_requests_already_merged_or_closed_is_struck(
         tasks=[Task(id=f"t{i}", description=d, status="pending") for i, d in enumerate(lines)]
     )
 
-    assert fabric._strike_settled_refs(agent) == 3
+    # What GitHub says is read behind the loop: nothing is struck on what is not known yet.
+    assert fabric._strike_settled_refs(agent) == 0
+    fabric._ref_reader.join(10)
+    # Then where she can look is known, then what is there: each pass strikes what it can.
+    struck = fabric._strike_settled_refs(agent)
+    fabric._ref_reader.join(10)
+    struck += fabric._strike_settled_refs(agent)
+    assert struck == 3
     tasks = agent.task_queue.tasks
     assert [t.status for t in tasks] == ["skipped"] * 3 + ["pending"] * 8
     # What ended, and when, is said where the mind will read it.
@@ -141,7 +148,7 @@ def test_a_task_about_pull_requests_already_merged_or_closed_is_struck(
     assert fabric._strike_settled_refs(agent) == 0
 
 
-def test_the_settled_pass_reads_a_little_at_a_time(tmp_path, monkeypatch) -> None:
+def test_the_settled_pass_reads_behind_the_loop_and_once(tmp_path, monkeypatch) -> None:
     fabric, agent, _ = _rig(tmp_path, monkeypatch)
     site = "Innovology/innovology.io"
     reads: list[str] = []
@@ -160,18 +167,20 @@ def test_the_settled_pass_reads_a_little_at_a_time(tmp_path, monkeypatch) -> Non
         }
 
     monkeypatch.setattr(grounding, "read_github_ref", _read)
-    monkeypatch.setattr(Fabric, "_SETTLED_READS_PER_PASS", 4)
     agent.task_queue = TaskQueue(
         tasks=[
             Task(id=f"t{n}", description=f"Merge {site}#{n} on GitHub", status="pending")
             for n in range(500, 510)
         ]
     )
-    # Four reads a pass: four struck, and the rest wait for the next.
-    assert fabric._strike_settled_refs(agent) == 4 and len(reads) == 4
-    assert fabric._strike_settled_refs(agent) == 4 and len(reads) == 8
-    assert fabric._strike_settled_refs(agent) == 2 and len(reads) == 10
-    # What was found closed is not asked about again.
+    # The pass itself reads nothing: it asks for the reading and goes on.
+    assert fabric._strike_settled_refs(agent) == 0 and all(
+        t.status == "pending" for t in agent.task_queue.tasks
+    )
+    fabric._ref_reader.join(10)
+    assert len(reads) == 10
+    # The next pass strikes from what was read, and asks again of nothing.
+    assert fabric._strike_settled_refs(agent) == 10
     assert fabric._strike_settled_refs(agent) == 0 and len(reads) == 10
 
 

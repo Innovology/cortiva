@@ -15,6 +15,7 @@ import logging
 import os
 import platform
 import re
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -6613,18 +6614,58 @@ class Fabric:
     )
     _SETTLED_REFS_MAX = 8
     _REF_OVER_TTL_S = 86400.0
-    # Reads are made where the fabric's one loop waits on them: a plan that
-    # names forty pull requests, each looked for in eight repositories, was
-    # two minutes of reading the first time it was read whole.
-    _SETTLED_READS_PER_PASS = 24
+    _REF_READS_BEHIND_MAX = 600
+
+    def _read_refs_behind(
+        self, agent_id: str, token: str, wanted: list[tuple[str, str]], *, repos: bool
+    ) -> None:
+        """Read GitHub references off the fabric's one loop, into the cache
+        the plan-time passes share; one reader at a time.
+
+        Read where the loop waits, a plan that named forty pull requests,
+        each looked for in the eight repositories its owner can see, was two
+        minutes in which nothing else on the fabric moved; read 24 at a time
+        it was nine seconds at every plan (Mini-2, 15 Dec 2026)."""
+        reader: threading.Thread | None = getattr(self, "_ref_reader", None)
+        if reader is not None and reader.is_alive():
+            return
+        from cortiva.core.grounding import _github_get, read_github_ref
+
+        cache: dict[str, tuple[float, dict[str, Any] | None]] = getattr(self, "_ref_cache", {})
+        self._ref_cache = cache
+        todo = list(dict.fromkeys(wanted))[: self._REF_READS_BEHIND_MAX]
+
+        def _work() -> None:
+            if repos:
+                try:
+                    data = _github_get(
+                        "https://api.github.com/user/repos?per_page=30&sort=pushed", token, 8.0
+                    )
+                    names = [str(r.get("full_name")) for r in data if r.get("full_name")][:8]
+                except Exception:
+                    names = []
+                cache[f"repos:{agent_id}"] = (time.monotonic(), {"repos": names})
+            for repo, num in todo:
+                owner, name = repo.split("/", 1)
+                try:
+                    ref = read_github_ref({"owner": owner, "repo": name, "number": num}, token)
+                except Exception:
+                    continue
+                cache[f"{repo}#{num}"] = (
+                    time.monotonic(),
+                    ref if ref.get("status") == "read" else None,
+                )
+
+        self._ref_reader = threading.Thread(target=_work, name="cortiva-ref-reader", daemon=True)
+        self._ref_reader.start()
 
     def _strike_settled_refs(self, agent: Agent) -> int:
         """Strike, at plan time, a pending task that asks for something to be
         done to pull requests or issues that are all merged or closed
-        already. Asked of GitHub with the agent's own token and kept, shared
-        with the pass above; no more than a handful of new reads are made in
-        one pass, and a task whose references are not all known yet waits
-        for the next. Returns how many tasks were struck.
+        already. What GitHub says is read behind the loop with the agent's
+        own token and kept, shared with the pass above: a task whose
+        references are not all known yet stands until the pass after they
+        are. Returns how many tasks were struck.
 
         Nothing reconciled a plan with what had since landed. In one
         afternoon 29 of a team's 98 work sessions, and 15 of 37 in one hour,
@@ -6635,13 +6676,7 @@ class Fabric:
         2026)."""
         if agent.task_queue is None:
             return 0
-        from cortiva.core.grounding import (
-            GITHUB_REF_RE,
-            _github_get,
-            agent_github_token,
-            github_login,
-            read_github_ref,
-        )
+        from cortiva.core.grounding import GITHUB_REF_RE, agent_github_token, github_login
 
         asked: list[tuple[Any, str]] = []
         for t in agent.task_queue.tasks:
@@ -6655,47 +6690,29 @@ class Fabric:
         token = agent_github_token(agent.directory)
         if not token:
             return 0
-        login = (github_login(token) or "").lower()
         cache: dict[str, tuple[float, dict[str, Any] | None]] = getattr(self, "_ref_cache", {})
         self._ref_cache = cache
         now = time.monotonic()
+        unread = object()
+        wanted: list[tuple[str, str]] = []
 
-        def _repos() -> list[str]:
-            key = f"repos:{agent.id}"
-            hit = cache.get(key)
-            if hit and now - hit[0] < self._REF_CACHE_TTL_S:
-                return list((hit[1] or {}).get("repos") or [])
-            try:
-                data = _github_get(
-                    "https://api.github.com/user/repos?per_page=30&sort=pushed", token, 8.0
-                )
-                names = [str(r.get("full_name")) for r in data if r.get("full_name")][:8]
-            except Exception:
-                names = []
-            cache[key] = (now, {"repos": names})
-            return names
-
-        reads = 0
-
-        def _resolve(repo: str, num: str) -> dict[str, Any] | None:
-            """What GitHub says of it; ``None`` where it is not there.
-            Raises LookupError once this pass has read its share."""
-            nonlocal reads
-            key = f"{repo}#{num}"
-            hit = cache.get(key)
+        def _kept(repo: str, num: str) -> Any:
+            """What GitHub said of it (``None``: not there); ``unread`` when
+            it has not been asked, or was asked too long ago."""
+            hit = cache.get(f"{repo}#{num}")
             if hit:
                 # What is closed, or is not there, is not asked about every hour.
                 over = hit[1] is None or str(hit[1].get("state")) == "closed"
                 if now - hit[0] < (self._REF_OVER_TTL_S if over else self._REF_CACHE_TTL_S):
                     return hit[1]
-            if reads >= self._SETTLED_READS_PER_PASS:
-                raise LookupError(key)
-            reads += 1
-            owner, name = repo.split("/", 1)
-            ref = read_github_ref({"owner": owner, "repo": name, "number": num}, token)
-            out = ref if ref.get("status") == "read" else None
-            cache[key] = (now, out)
-            return out
+            wanted.append((repo, num))
+            return unread
+
+        seen = cache.get(f"repos:{agent.id}")
+        repos: list[str] | None = None
+        if seen and now - seen[0] < self._REF_CACHE_TTL_S:
+            repos = list((seen[1] or {}).get("repos") or [])
+        login = ""
 
         def _ended(found: dict[str, Any], where: str) -> str:
             how = "was merged" if found.get("merged") else "was closed without merging"
@@ -6704,6 +6721,38 @@ class Fabric:
             except ValueError:
                 return f"{where} {how}"
             return f"{where} {how} on {day.day} {day.strftime('%b')}"
+
+        def _all_ended(refs: list[tuple[str | None, str]]) -> list[str]:
+            """How each thing named ended; [] when one has not, cannot be
+            placed, or is not known yet."""
+            nonlocal login
+            ended: list[str] = []
+            known = True
+            for repo, num in refs:
+                if not repo and repos is None:
+                    known = False
+                    continue
+                found_in: list[tuple[str, dict[str, Any]]] = []
+                for r in [repo] if repo else repos or []:
+                    got = _kept(r, num)
+                    if got is unread:
+                        known = False
+                    elif got is not None:
+                        found_in.append((r, got))
+                if not known:
+                    continue
+                if len(found_in) > 1:
+                    # A bare number found in several places is hers in one of them.
+                    login = login or (github_login(token) or "").lower()
+                    found_in = [
+                        (r, got)
+                        for r, got in found_in
+                        if login and str(got.get("author") or "").lower() == login
+                    ]
+                if len(found_in) != 1 or str(found_in[0][1].get("state")) != "closed":
+                    return []
+                ended.append(_ended(found_in[0][1], f"{found_in[0][0]}#{num}"))
+            return ended if known else []
 
         struck = 0
         for t, text in asked:
@@ -6721,29 +6770,7 @@ class Fabric:
             # A number it could not place may be the one still open.
             if not set(re.findall(r"#(\d{2,6})\b", text)) <= {num for _, num in refs}:
                 continue
-            ended: list[str] = []
-            for repo, num in refs:
-                try:
-                    found_in = [
-                        (r, got)
-                        for r in ([repo] if repo else _repos())
-                        if (got := _resolve(r, num)) is not None
-                    ]
-                except LookupError:
-                    # Not all known yet: the next pass reads on from here.
-                    ended = []
-                    break
-                if len(found_in) > 1:
-                    # A bare number found in several places is hers in one of them.
-                    found_in = [
-                        (r, got)
-                        for r, got in found_in
-                        if login and str(got.get("author") or "").lower() == login
-                    ]
-                if len(found_in) != 1 or str(found_in[0][1].get("state")) != "closed":
-                    ended = []
-                    break
-                ended.append(_ended(found_in[0][1], f"{found_in[0][0]}#{num}"))
+            ended = _all_ended(refs)
             if not ended:
                 continue
             t.status = "skipped"
@@ -6751,6 +6778,8 @@ class Fabric:
                 f"{t.description} *(struck: {'; '.join(ended)}: nothing is left to do there)*"
             )
             struck += 1
+        if wanted or repos is None:
+            self._read_refs_behind(agent.id, token, wanted, repos=repos is None)
         if struck:
             self._write_plan(agent)
             logger.info(
