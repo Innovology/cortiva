@@ -593,7 +593,11 @@ def test_what_waits_on_a_teammates_yes_becomes_their_next_work(tmp_path: Path, m
         "Ana: approve journal 1182 at https://ledger.example/review/1182; "
         "approve it at https://ledger.example: nobody named; the owner: sign mandate form 77"
     ) == [
-        ("Ana", "approve journal 1182 at https://ledger.example/review/1182"),
+        (
+            "Ana",
+            "approve journal 1182 at https://ledger.example/review/1182; "
+            "approve it at https://ledger.example: nobody named",
+        ),
         ("the owner", "sign mandate form 77"),
     ]
 
@@ -892,22 +896,109 @@ def test_a_steer_is_asked_of_the_frontier_model_where_the_operator_says_so(
 
     # Not said by the operator: her own mind, and nothing is launched.
     monkeypatch.setattr(wrapper, "deep_think", frontier("READY: NO\nFOCUS: 2\n"))
-    assert asyncio.run(fab._steer_as(lead, "You steer.", "sys")) == "READY: NO\nFOCUS: 3\n"
+    assert asyncio.run(fab._steer_as(lead, "You steer.", "sys")) == ("READY: NO\nFOCUS: 3\n", False)
     assert calls == [] and len(asked) == 1
 
     # Said: the frontier model is asked, told to use no tools, and its steer is taken.
     fab.steer_with_frontier = True
-    assert asyncio.run(fab._steer_as(lead, "You steer.", "sys")) == "READY: NO\nFOCUS: 2\n"
+    assert asyncio.run(fab._steer_as(lead, "You steer.", "sys")) == ("READY: NO\nFOCUS: 2\n", True)
     assert len(calls) == 1 and len(asked) == 1
     assert calls[0][0].startswith("sys\n\nYou steer.") and "Use no tools" in calls[0][0]
     assert "--max-turns" in calls[0][1]
 
     # It answers in another form (the week's allowance has run out): her own mind.
     monkeypatch.setattr(wrapper, "deep_think", frontier("You've hit your weekly limit"))
-    assert asyncio.run(fab._steer_as(lead, "You steer.", "sys")) == "READY: NO\nFOCUS: 3\n"
+    assert asyncio.run(fab._steer_as(lead, "You steer.", "sys")) == ("READY: NO\nFOCUS: 3\n", False)
     assert len(asked) == 2
 
     # It cannot be reached at all: her own mind.
     monkeypatch.setattr(wrapper, "deep_think", frontier(wrapper.DeepThinkError("no binary")))
-    assert asyncio.run(fab._steer_as(lead, "You steer.", "sys")) == "READY: NO\nFOCUS: 3\n"
+    assert asyncio.run(fab._steer_as(lead, "You steer.", "sys")) == ("READY: NO\nFOCUS: 3\n", False)
     assert len(asked) == 3
+
+
+def test_an_ask_is_kept_whole() -> None:
+    # A semicolon inside an ask, and a time of day, do not part it or name anybody.
+    assert st.parse_needs(
+        "Lena: restate the steer as 'no entry is missing; the feed takes every line', "
+        "any time, deadline 17:00 on Friday; the owner: sign mandate form 77"
+    ) == [
+        (
+            "Lena",
+            "restate the steer as 'no entry is missing; the feed takes every line', "
+            "any time, deadline 17:00 on Friday",
+        ),
+        ("the owner", "sign mandate form 77"),
+    ]
+    # Its last clause is kept, not only its first 300 characters.
+    long = (
+        "set the two mail variables on the host so that a statement, once one arrives, is "
+        "sent on to the owner. This is a separate gap from the bank feed and was found on "
+        "this run. The feed token is still worth renewing for the day the bank changes "
+        "its format, but it is not what keeps November from agreeing: the 14 lines are"
+    )
+    assert len(long) > 300
+    [(who, what)] = st.parse_needs(f"the owner: {long}")
+    assert who == "the owner" and what.endswith("the 14 lines are")
+    # Nothing before it to belong to: it is nobody's ask.
+    assert st.parse_needs("see https://ledger.example/review: nobody named") == []
+
+
+def test_a_steer_the_frontier_model_gave_reaches_the_members_as_she_gave_it(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from cortiva.skills.claude_code_deep_think import wrapper
+
+    steer = (
+        "READY: NO\nFOCUS: 3\nWHY: the bank feed is off.\n"
+        "TELL: Ben | Turn the bank feed back on in the bank's portal.\n"
+        "TELL: Ana | Match the 14 lines from the ledger.\n"
+        "WAITS: the bank | a new feed token\n"
+    )
+    # Their own minds, asked, would say it cannot be done and put other words in its place.
+    answers = {
+        **LAID,
+        "asks you to do this next: Turn the bank feed": (
+            "USES: deployment runner access\nHELD: NO\nMISSING: deployment runner access\n"
+            "HOLDER: the platform team\nINSTEAD: I will commit it to the feed repository\n"
+        ),
+        "asks you to do this next: Match the 14": "USES: the ledger\nHELD: YES\n",
+    }
+    fab, mission, asked = _fabric(tmp_path, monkeypatch, answers)
+    fab._what_is_held = lambda agent: "- ana: LEDGER_TOKEN\n- ben: nothing"
+    fab.steer_with_frontier = True
+    monkeypatch.setattr(
+        wrapper,
+        "deep_think",
+        lambda prompt, *, timeout_s=0.0, extra_args=None: SimpleNamespace(
+            text=steer, duration_s=10.0
+        ),
+    )
+    lead = fab.agents["lead"]
+    asyncio.run(fab._lay_out_stages(lead, mission))
+    before = len(asked)
+    asyncio.run(fab._steer_stages(lead, mission))
+
+    # She had what the team holds in front of her: her lines are not judged again.
+    assert not [q for q in asked[before:] if "asks you to do this next" in q]
+    ben = _tasks(fab, "ben")[0]
+    assert ben.startswith("Steering from Lena: Turn the bank feed back on in the bank's portal.")
+    assert "feed repository" not in ben and "does not hold" not in ben
+    assert _tasks(fab, "ana")[0].startswith("Steering from Lena: Match the 14 lines")
+    record = st.of(tmp_path, "m-1")
+    assert record is not None
+    assert [(w["who"], w["what"]) for w in record["waits"]] == [("the bank", "a new feed token")]
+
+    # Her own mind's steer is still put to the one told to do it.
+    (tmp_path / "own").mkdir()
+    fab2, mission2, asked2 = _fabric(
+        tmp_path / "own", monkeypatch, {**answers, "You steer.": steer}
+    )
+    fab2._what_is_held = lambda agent: "- ana: LEDGER_TOKEN\n- ben: nothing"
+    asyncio.run(fab2._lay_out_stages(fab2.agents["lead"], mission2))
+    asyncio.run(fab2._steer_stages(fab2.agents["lead"], mission2))
+    assert [q for q in asked2 if "asks you to do this next: Turn the bank feed" in q]
+    assert _tasks(fab2, "ben")[0].startswith("Steering from Lena: I will commit it to the feed")

@@ -79,6 +79,8 @@ MAX_CHECKS = 5
 MAX_FIXES = 3
 MAX_OWN = 3
 MAX_NEEDS = 3
+# An ask is kept whole: its last clause is as likely to be the point as its first.
+NEED_KEPT = 600
 # The same yes is asked of the same person again no sooner than this.
 ASK_AGAIN_H = 3.0
 # Something a member said waits on someone outside the team stays on the
@@ -744,17 +746,31 @@ def _refs(text: str) -> frozenset[str]:
 
 
 def parse_needs(text: str) -> list[tuple[str, str]]:
-    """(who, what they must say yes to) for each line of ``--needs``."""
-    out: list[tuple[str, str]] = []
+    """(who, what they must say yes to) for each ask of ``--needs``.
+
+    Asks are parted by semicolons, each "who: what". What follows a
+    semicolon and names nobody is the rest of the ask before it: it is kept
+    with it, not dropped and not made into an ask of its own, and a time of
+    day is not a person.
+
+    Two members told their lead that what she was telling the mission's
+    setter did not match what they had found. Each reached her cut off in
+    mid-sentence, one at a semicolon ("restate the wording as 'zero real
+    leads") and one at 300 characters ("...but are not"), and a deadline of
+    17:00 was kept as somebody the team waited on. She went on saying it,
+    and so did a stronger model put in her seat (Mini-2, 12 to 15 Dec 2026)."""
+    out: list[list[str]] = []
     for part in str(text or "").split(";"):
         who, sep, what = part.partition(":")
         who = " ".join(who.split()).strip(" .,-")
-        what = " ".join(what.split()).rstrip(".")
-        if not sep or not who or "http" in who.lower() or len(who.split()) > 6:
-            continue
-        if len(what) >= 8:
-            out.append((who[:60], what[:300]))
-    return out[:MAX_NEEDS]
+        said = " ".join(what.split()).rstrip(".")
+        clock = who[-1:].isdigit() and what[:1].isdigit()
+        named = bool(sep and who and not clock) and "http" not in who.lower()
+        if named and len(who.split()) <= 6 and len(said) >= 8:
+            out.append([who[:60], said])
+        elif out and part.strip():
+            out[-1][1] = f"{out[-1][1]}; {' '.join(part.split()).rstrip('.')}"
+    return [(who, what[:NEED_KEPT]) for who, what in out[:MAX_NEEDS]]
 
 
 def note_need(
@@ -786,10 +802,10 @@ def note_need(
             since = _hours_since(str(row.get("at") or ""), moment)
             if since is not None and since < ASK_AGAIN_H:
                 return False
-            row.update({"what": what[:300], "by": by, "at": moment.isoformat()})
+            row.update({"what": what[:NEED_KEPT], "by": by, "at": moment.isoformat()})
             save(agents_dir, records)
             return True
-    needs.append({"who": who, "what": what[:300], "by": by, "at": moment.isoformat()})
+    needs.append({"who": who, "what": what[:NEED_KEPT], "by": by, "at": moment.isoformat()})
     del needs[:-12]
     save(agents_dir, records)
     return True

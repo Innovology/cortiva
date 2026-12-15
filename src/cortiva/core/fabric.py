@@ -10374,7 +10374,7 @@ class Fabric:
 
     _STEER_FRONTIER_TIMEOUT_S = 180.0
 
-    async def _steer_as(self, lead: Agent, prompt: str, system: str) -> str:
+    async def _steer_as(self, lead: Agent, prompt: str, system: str) -> tuple[str, bool]:
         """The lead's steer. Where the operator has said so it is asked of the
         frontier model first; her own mind is asked where there is none,
         where it does not answer, and where it answers in another form.
@@ -10386,7 +10386,9 @@ class Fabric:
         with every other member waiting. The frontier model told the
         mission's setter that no real lead had arrived, three times of three
         once her team's corrections were in front of it, in ten seconds
-        (Mini-2, 15 Dec 2026)."""
+        (Mini-2, 15 Dec 2026).
+
+        Returns the steer and whether the frontier model gave it."""
         from cortiva.core import stages as _st
 
         if getattr(self, "steer_with_frontier", False):
@@ -10411,7 +10413,7 @@ class Fabric:
                         lead.id,
                         float(getattr(res, "duration_s", 0.0) or 0.0),
                     )
-                    return text
+                    return text, True
                 logger.warning(
                     "Stages: the frontier model did not answer %s's steer in the form asked "
                     "for (%s); her own mind is asked",
@@ -10425,7 +10427,7 @@ class Fabric:
                     type(exc).__name__,
                     " ".join(str(exc).split())[:160],
                 )
-        return await self._ponder_as(lead, prompt, system)
+        return await self._ponder_as(lead, prompt, system), False
 
     def _stages_record_for(self, agent: Agent) -> tuple[dict[str, Any], dict[str, Any]] | None:
         """(mission, the way laid out for it) for the first of this agent's
@@ -11454,24 +11456,23 @@ class Fabric:
                 closed = str(last.get("closing") or "")
         except Exception:
             logger.debug("no stand-up to steer from", exc_info=True)
-        review = _st.parse_review(
-            await self._steer_as(
-                lead,
-                _st.review_prompt(
-                    mission,
-                    record,
-                    team,
-                    finished,
-                    self._measures_context(lead),
-                    closed,
-                    self._what_is_held(lead),
-                    asked,
-                    issuer,
-                    self._stopped_in_team(team),
-                ),
-                _st.SYSTEM,
-            )
+        steer, by_frontier = await self._steer_as(
+            lead,
+            _st.review_prompt(
+                mission,
+                record,
+                team,
+                finished,
+                self._measures_context(lead),
+                closed,
+                self._what_is_held(lead),
+                asked,
+                issuer,
+                self._stopped_in_team(team),
+            ),
+            _st.SYSTEM,
         )
+        review = _st.parse_review(steer)
         # Someone on the team is not someone outside it: a lead named
         # herself as the one a key was waited on from. What is said to wait
         # on a member is put to that member, who says whether they hold it.
@@ -11597,15 +11598,31 @@ class Fabric:
         async def turn(who: str, text: str, *, own: bool = False) -> None:
             """Give a member what the lead asks of them, once they have
             said it can be done with what the team holds. ``own`` is the
-            lead's own name put to something."""
+            lead's own name put to something.
+
+            A steer the frontier model gave is given as she gave it. Her
+            first one took ten seconds; the two questions then put to each
+            member's own mind about each of its six lines took seventeen
+            minutes of the one local model. That mind passed all six as not
+            stopped, said four could not be done for want of things nobody
+            had asked for ("deployment runner access", held by a
+            "Platform/DevOps team"), and gave those four members its own
+            words in place of hers, two of them naming repositories that do
+            not exist. The frontier model, put the same twelve questions,
+            said none of the six could be done: the question counts whatever
+            is not on a list of credentials as not held (Mini-2, 15 Dec
+            2026)."""
             member = self.agents.get(who)
             if member is None or (who, text) in turned:
                 return
             turned.add((who, text))
+            # A steer the frontier model gave had what was said to stop and
+            # what the team holds in front of it: its lines are not judged
+            # again, one by one, by a mind that sees less (see below).
             # What whoever set the mission said to stop is not taken up,
             # whoever asks for it.
             ledger = _as.of(self.agents_dir, mid)
-            if _as.stops(ledger):
+            if not by_frontier and _as.stops(ledger):
                 try:
                     toward = _as.parse_told(
                         await self._ponder_as(
@@ -11630,7 +11647,7 @@ class Fabric:
                     )
                     return
             # The one told to do a thing says whether it can be done.
-            if holds:
+            if holds and not by_frontier:
                 try:
                     held, missing, holder, instead = _st.parse_can(
                         await self._ponder_as(
