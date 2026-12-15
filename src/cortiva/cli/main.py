@@ -1622,7 +1622,10 @@ def cmd_stage(args: argparse.Namespace) -> None:
             )
         else:
             resp = client.send_sync(
-                "stage.list", token=token, full=bool(getattr(args, "full", False))
+                "stage.list",
+                token=token,
+                full=bool(getattr(args, "full", False)),
+                check=str(getattr(args, "check", "") or ""),
             )
         if not resp.get("ok"):
             print(f"failed: {resp.get('error', 'unknown error')}")
@@ -2273,6 +2276,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     stage_list.add_argument(
         "--full", action="store_true", help="Every finding written out whole, not held in view"
+    )
+    stage_list.add_argument(
+        "--check",
+        default="",
+        help="One check written out whole, by its number (3.4), or one stage (3)",
     )
     stage_found = stage_sub.add_parser("found", help="Record what you saw when you made a check")
     stage_found.add_argument("--mission", default="", help="Mission id (yours, if left out)")

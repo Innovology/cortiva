@@ -713,3 +713,100 @@ def test_what_the_team_can_do_itself_is_done_by_whoever_is_named(
         "recode the Sundry entries",
     ]
     assert not any("recode the Sundry" in t for w in ("ana", "ben", "lead") for t in _tasks(fab, w))
+
+
+def _long_way(tmp_path: Path) -> dict:
+    """Three stages open at once, each walked many times by three members."""
+    record = _record()
+    for n in (1, 2, 3):
+        for i in range(14):
+            st.add_check(record, n, f"stage {n}: a further look, number {i}", ("ana", "ben")[i % 2])
+    record["focus"] = 2
+    st.save(tmp_path, {"m-1": record})
+    minute = 0
+    for n in (1, 2, 3):
+        for c in list(st.stage_of(record, n)["checks"]):
+            minute += 1
+            k = int(c["k"])
+            st.record_found(
+                tmp_path,
+                "m-1",
+                n,
+                k,
+                str(c.get("who") or "ben"),
+                order="in-order" if k <= 2 else "not-in-order",
+                found=f"finding {n}.{k}: " + "the same thing seen again " * 30,
+                now=T0 + timedelta(minutes=minute),
+            )
+            # Each waits on someone's yes, named the way sessions name people.
+            who = ("Ana (Bookkeeper)", "ben-books or ana-books", "the owner")[k % 3]
+            st.note_need(tmp_path, "m-1", n, k, who, f"approve change {n}{k:02d}", "lead", now=T0)
+    kept = st.of(tmp_path, "m-1")
+    assert kept is not None
+    return kept
+
+
+def test_a_members_page_is_held_short_the_whole_way_through(tmp_path: Path) -> None:
+    kept = _long_way(tmp_path)
+    whole = st.page(kept, full=True)
+    theirs = st.page(kept, for_member="ana")
+    # Three stages open at once: bounded for each stage, the page was three times as long.
+    assert len(whole) > 40_000 and len(theirs) < 9000
+    told = [ln for ln in theirs.splitlines() if ln.startswith("   - ")]
+    assert len(told) == st.PAGE_MEMBER_CHECKS
+    # What is told is theirs: the latest that touched them, wherever on the way it is.
+    assert all("ana" in ln or "← yours" in ln for ln in told)
+    last_stage = int(kept["stages"][-1]["n"])
+    assert sum(1 for ln in told if ln.startswith(f"   - {last_stage}.")) >= 1
+    # The rest is named by its number, with where each can be read whole.
+    assert "Not in order when last looked at (`cortiva stage list --check <number>`" in theirs
+    assert "Waiting on your yes as well" in theirs
+    assert "In order: 2." in theirs and "In order, or set aside:" not in theirs
+    # The lead, steering, still has the latest of every stage in front of them.
+    held = st.page(kept)
+    assert held.count("NOT IN ORDER") == 3 * st.PAGE_FAULTS
+    assert "Not in order when last looked at, further back" in held
+
+
+def test_a_yes_waited_for_is_theirs_however_they_are_named(tmp_path: Path) -> None:
+    kept = _long_way(tmp_path)
+    assert st._waits_on({"who": "Ana (Bookkeeper)"}, "ana")
+    assert st._waits_on({"who": "ben-books or ana-books"}, "ana")
+    assert st._waits_on({"who": "ceo (Maren) or the owner"}, "ceo")
+    assert not st._waits_on({"who": "Anabel in accounts"}, "ana")
+    assert not st._waits_on({"who": "the owner"}, "ana") and not st._waits_on({"who": "ana"}, "")
+    theirs = st.page(kept, for_member="ana")
+    waits = [ln for ln in theirs.splitlines() if "← waits on you" in ln]
+    assert waits and all("Ana (Bookkeeper)" in ln or "ana-books" in ln for ln in waits)
+    # Nobody is told that what waits on the owner waits on them.
+    assert not any("the owner since" in ln for ln in waits)
+
+
+def test_one_check_is_read_whole_by_its_number(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+
+    kept = _long_way(tmp_path)
+    one = st.one(kept, 2, 7)
+    assert ("finding 2.7: " + "the same thing seen again " * 30).strip() in one
+    assert "finding 2.8:" not in one and "approve change 207" in one
+    assert "2. **Each is entered and coded**" in one and "1. **Documents" not in one
+    assert len(st.one(kept, 2)) > len(one) and "finding 2.8:" in st.one(kept, 2)
+    assert st.one(kept, 2, 99) == "" and st.one(kept, 9) == ""
+
+    fab, _mission, _ = _fabric(tmp_path, monkeypatch, {})
+    fab._chat_whoami = lambda token: ("ana", "s")
+    said = asyncio.run(fab._ipc_stage_list(token="t", check="2.7"))
+    assert said["ok"] and said["text"] == one
+    assert "finding 2.8:" in asyncio.run(fab._ipc_stage_list(token="t", check="2"))["text"]
+    assert (
+        "Nothing on the way is numbered 2.99"
+        in (asyncio.run(fab._ipc_stage_list(token="t", check="2.99"))["text"])
+    )
+    assert (
+        "Nothing on the way is numbered seven"
+        in (asyncio.run(fab._ipc_stage_list(token="t", check="seven"))["text"])
+    )
+    # Asked for nothing in particular, a session has its own page as before.
+    assert asyncio.run(fab._ipc_stage_list(token="t"))["text"].startswith(
+        "## 🧭 The way to the end"
+    )

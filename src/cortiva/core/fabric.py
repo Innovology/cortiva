@@ -11522,12 +11522,26 @@ class Fabric:
             logger.info("Stages: %s on where %s stands: %s", lead.id, mid, review["say"][:300])
 
     async def _ipc_stage_list(
-        self, token: str = "", full: bool = False, **_: Any
+        self, token: str = "", full: bool = False, check: str = "", **_: Any
     ) -> dict[str, Any]:
         who = self._chat_whoami(token)
         if who is None:
             return {"ok": False, "error": "this session has no valid token"}
         agent = self.agents.get(who[0])
+        if agent is not None and str(check).strip():
+            # One check, or one stage, written out whole: the page names the
+            # rest of the way by number, and this is where each is read.
+            from cortiva.core import stages as _st
+
+            at = re.fullmatch(r"\s*(\d{1,2})(?:\.(\d{1,3}))?\s*", str(check))
+            got = self._stages_record_for(agent)
+            text = _st.one(got[1], int(at.group(1)), int(at.group(2) or 0)) if at and got else ""
+            return {
+                "ok": True,
+                "text": text
+                or f"Nothing on the way is numbered {str(check).strip()}: a check is "
+                "<stage>.<check>, as the page names it (3.4), and a stage is its number.",
+            }
         text = self._stages_context(agent, full=bool(full)) if agent is not None else ""
         return {"ok": True, "text": text or "No way to the end has been laid out yet."}
 

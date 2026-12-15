@@ -916,6 +916,19 @@ def _midnight() -> float:
     return datetime.combine(date.today(), datetime.min.time()).timestamp()
 
 
+# How much of a long floor is told: this many stations in their own lines,
+# this many more by name, this many of the colleagues'; a purpose is cut here.
+FLOOR_TOLD = 8
+FLOOR_NAMED = 12
+FLOOR_THEIRS = 5
+FLOOR_PURPOSE = 240
+
+
+def _cut(text: object, limit: int) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
 def floor_report(
     agent_dir: Path,
     *,
@@ -944,6 +957,9 @@ def floor_report(
     most_wanted = sorted((demand or {}).items(), key=lambda kv: -kv[1])[:3]
     asked_for = {name for name, n in most_wanted if n > 0}
     idle_hints = 3
+    # (how much it needs her, its name, its lines): a long floor is told from
+    # the top of this, and the rest of it is named.
+    floor: list[tuple[int, str, list[str]]] = []
     for st in all_stations:
         rows = [r for r in ledger if r.station == st.name and not r.author]
         mine = [r for r in rows if not r.used_by and r.at >= midnight]
@@ -959,8 +975,8 @@ def floor_report(
         else:
             state = "ready, shared with the team"
         line = (
-            f"- **{st.name}** ({state}): {st.purpose or 'no purpose written'} — "
-            f"today {len(mine)} run(s), {len(failed)} failed"
+            f"- **{st.name}** ({state}): {_cut(st.purpose, FLOOR_PURPOSE) or 'no purpose written'}"
+            f" — today {len(mine)} run(s), {len(failed)} failed"
         )
         if lent:
             by: dict[str, int] = {}
@@ -971,15 +987,19 @@ def floor_report(
             line += f"; built by you, it did colleagues' work {len(lent)} time(s) this week ({who})"
             if bad:
                 line += f", {bad} failed"
-        lines.append(line)
+        block = [line]
+        rank = 5 if st.ready else 2
+        if mine or lent:
+            rank = 3
         if failed:
             last = failed[-1]
-            lines.append(f"  last failure: {last.error[:160]} (task: {last.description[:60]})")
+            block.append(f"  last failure: {last.error[:160]} (task: {last.description[:60]})")
+            rank = 0
         streak = failing_unchanged(st, agent_dir) if st.ready else []
         if len(streak) > 1:
             same = len({r.error for r in streak}) == 1
             changed = _touched(st)
-            lines.append(
+            block.append(
                 f"  it has failed {len(streak)} times running since {_clock(streak[0].at)}"
                 + (", each time with that same failure" if same else "")
                 + (
@@ -989,20 +1009,23 @@ def floor_report(
                 )
                 + ". A task it has already failed on is in your hands, not its."
             )
+            rank = 0
         lent_failed = [r for r in lent if not r.ok]
         if lent_failed:
             last = lent_failed[-1]
-            lines.append(
+            block.append(
                 f"  last failure for {last.used_by}: {last.error[:160]} "
                 f"(task: {last.description[:60]})"
             )
+            rank = 0
         if st.ready and not rows and idle_hints and _age_s(st.directory / MANIFEST) > 86400:
             idle_hints -= 1
-            lines.append(
+            block.append(
                 "  never run — no task has arrived in the words it listens for "
                 f"({'; '.join(st.matches[:4]) or 'none'}). Put the wording your tasks "
                 "really arrive in into `matches` in its station.yaml."
             )
+            rank = min(rank, 4)
         wanted = (demand or {}).get(st.name, 0) if st.name in asked_for else 0
         if st.ready and problem and (wanted or st.shared):
             ask = (
@@ -1012,21 +1035,47 @@ def floor_report(
             )
             # What is wrong with the code, not merely that the flag is off.
             why = _sharing_problem(st, opted_in=True) or problem
-            lines.append(
+            block.append(
                 f"  {ask}, but it cannot run for them: {why}. To put it on the team's floor "
                 "under your name, take `agent_dir` from the input and set `shared: true`."
             )
+            rank = min(rank, 1)
+        floor.append((rank, st.name, block))
+    # A short floor is told whole, in its own order. A long one tells what
+    # needs her first and names the rest: thirty-two stations, a dozen of them
+    # one idea built again under a new name, were 9,800 characters of every
+    # thought and every work session (Mini-2, 15 Dec 2026).
+    told_names = {name for _, name, _ in sorted(floor, key=lambda f: f[0])[:FLOOR_TOLD]}
+    for _, name, block in floor:
+        if name in told_names:
+            lines += block
+    rest = [name for _, name, _ in floor if name not in told_names]
+    if rest:
+        lines.append(
+            f"- …and {len(rest)} more of yours with nothing to tell today (each one's "
+            "purpose is in its station.yaml): "
+            + ", ".join(rest[:FLOOR_NAMED])
+            + (f", and {len(rest) - FLOOR_NAMED} others" if len(rest) > FLOOR_NAMED else "")
+        )
     if theirs:
         lines += ["", "### Stations your colleagues built that take your work", ""]
-        for st in theirs[:8]:
+        ran: list[tuple[int, int, str]] = []
+        for st in theirs:
             for_me = [r for r in ledger if r.station == st.name and r.author == st.author and r.ok]
             today = sum(1 for r in for_me if r.at >= midnight)
-            lines.append(
-                f"- **{st.name}** — built by {st.author}: {st.purpose or 'no purpose written'}"
-                f" — ran for you {today} time(s) today, {len(for_me)} in all"
+            ran.append(
+                (
+                    -len(for_me),
+                    len(ran),
+                    f"- **{st.name}** — built by {st.author}: "
+                    f"{_cut(st.purpose, FLOOR_PURPOSE) or 'no purpose written'}"
+                    f" — ran for you {today} time(s) today, {len(for_me)} in all",
+                )
             )
-        if len(theirs) > 8:
-            lines.append(f"- …and {len(theirs) - 8} more")
+        # Those that have taken her work come first.
+        lines += [text for _, _, text in sorted(ran)[:FLOOR_THEIRS]]
+        if len(theirs) > FLOOR_THEIRS:
+            lines.append(f"- …and {len(theirs) - FLOOR_THEIRS} more")
     for text in told[-4:]:
         lines.append("")
         lines.append(f"Note: {text}")

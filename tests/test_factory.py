@@ -983,3 +983,35 @@ async def test_a_step_github_shows_as_owed_is_not_a_stations(tmp_path: Path) -> 
     # Something else that mentions the same words is the station's to try.
     other = Task(id="t2", description="Check lead capture ops for today")
     assert await fabric._run_through_station(agent, other) is True
+
+
+def test_a_long_floor_tells_what_needs_her_and_names_the_rest(tmp_path: Path) -> None:
+    """Mini-2, 15 December 2026: thirty-two stations, a dozen of them one idea
+    built again under a new name, each with its purpose in every prompt."""
+    for i in range(30):
+        d = _station(tmp_path, f"quiet-{i:02d}", OK_BODY)
+        manifest = yaml.safe_load((d / "station.yaml").read_text())
+        manifest["purpose"] = f"quiet station {i}: " + "the same idea built again " * 20
+        (d / "station.yaml").write_text(yaml.safe_dump(manifest))
+    _station(tmp_path, "zz-broken", FAIL_BODY)
+    _station(tmp_path, "zz-half-built", OK_BODY, ready=False)
+    _station(tmp_path, "zz-busy", OK_BODY)
+    fx.record_run(tmp_path, fx.StationRun("zz-busy", "t1", "Weekly digest", True, "sent"))
+    for n in range(3):
+        fx.record_run(
+            tmp_path, fx.StationRun("zz-broken", f"t{n}", "Send it", False, error="SMTP refused")
+        )
+
+    rep = fx.floor_report(tmp_path)
+    told = [ln for ln in rep.splitlines() if ln.startswith("- **")]
+    assert len(told) == fx.FLOOR_TOLD and len(rep) < 5000
+    # Last on the floor by name, and told all the same: they are what needs her.
+    assert "**zz-broken** (ready)" in rep and "last failure: SMTP refused" in rep
+    assert "it has failed 3 times running" in rep
+    assert "**zz-half-built** (BEING BUILT — not yet taking work)" in rep
+    assert "**zz-busy** (ready): zz-busy purpose — today 1 run(s), 0 failed" in rep
+    # The rest is named, and a purpose is not written out at length.
+    assert f"…and {33 - fx.FLOOR_TOLD} more of yours with nothing to tell today" in rep
+    assert "quiet-29" in rep.split("more of yours")[1] or "others" in rep.split("more of yours")[1]
+    assert "the same idea built again " * 12 not in rep
+    assert "yours to fix" in rep

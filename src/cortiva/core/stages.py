@@ -915,46 +915,131 @@ PAGE_FAULTS = 5
 PAGE_OWN_FAULTS = 8
 PAGE_NEEDS = 2
 PAGE_WAITS = 5
+# A member's own page, the whole way through: this many checks are told in a
+# line each. Bounded for each stage and not for the page, it reached 34,000
+# characters with three stages open, and went whole into every thought and
+# every work session of five members (Mini-2, 15 Dec 2026).
+PAGE_MEMBER_CHECKS = 6
+ONE_CHECK = "`cortiva stage list --check <number>` has each"
 
 
 def _short(text: Any, limit: int) -> str:
-    said = " ".join(str(text or "").split())
-    return said if len(said) <= limit else said[:limit].rstrip() + " …"
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def _needs_latest(check: dict[str, Any]) -> list[dict[str, Any]]:
+    """The asks of a colleague on a check, the latest to each person."""
+    latest: dict[str, dict[str, Any]] = {}
+    for need in check.get("needs") or []:
+        if isinstance(need, dict):
+            latest[_norm(str(need.get("who")))] = need
+    return sorted(latest.values(), key=lambda r: str(r.get("at") or ""))
 
 
 def _needs_shown(check: dict[str, Any]) -> list[dict[str, Any]]:
     """The asks of a colleague still worth showing on a check: the latest
     to each person, a couple at most."""
-    latest: dict[str, dict[str, Any]] = {}
-    for need in check.get("needs") or []:
-        if isinstance(need, dict):
-            latest[_norm(str(need.get("who")))] = need
-    rows = sorted(latest.values(), key=lambda r: str(r.get("at") or ""))
-    return rows[-PAGE_NEEDS:]
+    return _needs_latest(check)[-PAGE_NEEDS:]
 
 
-def page(record: dict[str, Any], *, for_member: str = "", full: bool = False) -> str:
+def _waits_on(need: dict[str, Any], member: str) -> bool:
+    """Whether a yes is waited for from ``member``: named alone, with what
+    they are called beside it, or by an account that carries their name."""
+    if not member:
+        return False
+    who = str(need.get("who") or "")
+    return re.search(rf"(?<![a-z0-9]){re.escape(member)}(?![a-z0-9])", who, re.I) is not None
+
+
+def _told_to(record: dict[str, Any], member: str) -> set[tuple[int, int]]:
+    """The checks told in a line each on ``member``'s page. What is theirs
+    to look at comes first; then what last touched them, a fault they found
+    or a yes waited for from them, the newest first; then the latest anyone
+    found where the work goes first, and what others have yet to look at.
+    A short way is told whole; of a long one the rest is named by number."""
+    focus = int(record.get("focus") or 0)
+    to_look: list[tuple[int, int]] = []
+    not_theirs: list[tuple[int, int]] = []
+    own: list[tuple[str, tuple[int, int]]] = []
+    team: list[tuple[str, tuple[int, int]]] = []
+    far: list[tuple[str, tuple[int, int]]] = []
+    for st in record.get("stages") or []:
+        for c in st.get("checks") or []:
+            order = c.get("order")
+            if order in ("in order", "set aside"):
+                continue
+            key = (int(st["n"]), int(c["k"]))
+            at = str(c.get("at") or "")
+            touched = [str(n.get("at") or "") for n in _needs_latest(c) if _waits_on(n, member)]
+            if not order:
+                if str(c.get("who")) == member:
+                    to_look.append(key)
+                elif touched:
+                    own.append((max(touched), key))
+                else:
+                    not_theirs.append(key)
+                continue
+            if member in (str(c.get("who")), str(c.get("by") or "")):
+                touched.append(at)
+            if touched:
+                own.append((max(touched), key))
+            elif key[0] == focus:
+                team.append((at, key))
+            else:
+                far.append((at, key))
+    ranked = to_look + [k for row in (own, team, far) for _, k in sorted(row, reverse=True)]
+    return set((ranked + not_theirs)[:PAGE_MEMBER_CHECKS])
+
+
+def one(record: dict[str, Any], n: int, k: int = 0) -> str:
+    """One stage, or one check of it, written out whole."""
+    stage = stage_of(record, n)
+    if stage is None:
+        return ""
+    checks = [c for c in stage.get("checks") or [] if not k or int(c.get("k") or 0) == int(k)]
+    if k and not checks:
+        return ""
+    return page({**record, "stages": [{**stage, "checks": checks}]}, full=True, tail=False)
+
+
+def page(
+    record: dict[str, Any], *, for_member: str = "", full: bool = False, tail: bool = True
+) -> str:
     """The way to the end as it stands: what was believed, what was found.
     Held in view: what is in order is named by its number, what is not is
-    told in a line. ``full`` writes every finding out whole."""
+    told in a line. ``full`` writes every finding out whole. For a member
+    the page is held short the whole way through: what is theirs and the
+    latest where the work goes first are told, the rest is named. ``tail``
+    is what follows the stages: the steer, what waits, what is kept."""
     lead = str(record.get("lead") or "the lead")
+    brief = bool(for_member) and not full
+    leads = not for_member or for_member == lead
+    told = _told_to(record, for_member) if brief else set()
+    focus_n = int(record.get("focus") or 0)
     lines = [
         f"## 🧭 The way to the end: {record.get('title')}",
         f"Laid out by {lead}, {_when(str(record.get('at') or ''))}. {PRINCIPLE}",
         f"The end: {record.get('end')}",
         "",
     ]
+    more_asked: list[str] = []
     for st in record.get("stages") or []:
+        n = int(st["n"])
         ours = st.get("ours")
         whose = "" if ours is None else " (ours to change)" if ours else " (not ours to change)"
         lines.append(f"{st['n']}. **{st['name']}**{whose}")
         looked = [c for c in st.get("checks") or [] if c.get("order")]
-        if st.get("read"):
+        here = {k for sn, k in told if sn == n}
+        # On a member's page a stage is opened where something of it is told.
+        opened = not brief or bool(here) or n == focus_n
+        if st.get("read") and opened:
             lines.append(f"   Read by: {st['read'] if full else _short(st['read'], 200)}")
         if st.get("known") and (full or not looked):
             lines.append(f"   {lead} believed, before anyone looked: {st['known']}")
         settled: list[str] = []
         earlier: list[str] = []
+        unlooked: list[str] = []
         faults = sorted(
             (
                 c
@@ -964,11 +1049,6 @@ def page(record: dict[str, Any], *, for_member: str = "", full: bool = False) ->
             key=lambda c: str(c.get("at") or ""),
         )
         latest = {int(c["k"]) for c in faults[-PAGE_FAULTS:]}
-        if for_member:
-            theirs = [
-                c for c in faults if for_member in (str(c.get("who")), str(c.get("by") or ""))
-            ]
-            latest |= {int(c["k"]) for c in theirs[-PAGE_OWN_FAULTS:]}
         for c in st.get("checks") or []:
             who = str(c.get("who") or "nobody yet")
             own = bool(for_member) and for_member in (who, str(c.get("by") or ""))
@@ -980,7 +1060,15 @@ def page(record: dict[str, Any], *, for_member: str = "", full: bool = False) ->
                     f"{st['n']}.{c['k']}" + (" (set aside)" if c["order"] == "set aside" else "")
                 )
                 continue
-            if not full and c.get("order") and int(c["k"]) not in latest:
+            if brief and int(c["k"]) not in here:
+                if any(_waits_on(need, for_member) for need in _needs_latest(c)):
+                    more_asked.append(f"{st['n']}.{c['k']}")
+                elif c.get("order"):
+                    earlier.append(f"{st['n']}.{c['k']}")
+                else:
+                    unlooked.append(f"{st['n']}.{c['k']} ({who})")
+                continue
+            if not brief and not full and c.get("order") and int(c["k"]) not in latest:
                 earlier.append(f"{st['n']}.{c['k']}")
                 continue
             if c.get("order") == "set aside":
@@ -1007,25 +1095,50 @@ def page(record: dict[str, Any], *, for_member: str = "", full: bool = False) ->
                 lines.append(
                     f"   - {st['n']}.{c['k']} {what} — not looked at yet ({who}{again})" + mine
                 )
-            for need in (c.get("needs") or []) if full else _needs_shown(c):
-                yours = " ← waits on you" if for_member and need.get("who") == for_member else ""
+            if full:
+                needs = c.get("needs") or []
+            elif brief:
+                # The yes waited for from them, when there is one; else the latest.
+                every = _needs_latest(c)
+                needs = [x for x in every if _waits_on(x, for_member)] or every
+                needs = needs[-PAGE_NEEDS:]
+            else:
+                needs = _needs_shown(c)
+            for need in needs:
+                yours = " ← waits on you" if _waits_on(need, for_member) else ""
                 lines.append(
                     f"     Done by {need.get('by')} and waiting on a yes from "
                     f"{need.get('who')} since {_when(str(need.get('at') or ''))}: "
                     f"{need.get('what') if full else _short(need.get('what'), PAGE_FOUND)}{yours}"
                 )
-        if earlier:
+        if earlier and brief:
             lines.append(
-                "   Not in order when last looked at, further back (`cortiva stage list "
-                "--full` has each): " + ", ".join(earlier)
+                f"   Not in order when last looked at ({ONE_CHECK}): " + ", ".join(earlier)
             )
-        if settled:
+        elif earlier:
+            lines.append(
+                f"   Not in order when last looked at, further back ({ONE_CHECK}): "
+                + ", ".join(earlier)
+            )
+        if unlooked:
+            lines.append("   Not looked at yet: " + ", ".join(unlooked))
+        if settled and brief:
+            aside = sum(1 for s in settled if s.endswith("(set aside)"))
+            lines.append(
+                f"   In order: {len(settled) - aside}."
+                + (f" Set aside, no more work goes to them: {aside}." if aside else "")
+            )
+        elif settled:
             lines.append("   In order, or set aside: " + ", ".join(settled))
-        could = [str(o) for o in st.get("own") or []]
+        could = [str(o) for o in st.get("own") or []] if opened else []
         if could and not full:
             could = [_short(o, PAGE_FOUND) for o in could[-2:]]
         if could:
             lines.append("   The team could itself, waiting on nobody: " + "; ".join(could))
+    if not tail:
+        return "\n".join(lines)
+    if more_asked:
+        lines += ["", f"Waiting on your yes as well ({ONE_CHECK}): " + ", ".join(more_asked)]
     if record.get("reviewed_at"):
         focus = stage_of(record, int(record.get("focus") or 0))
         ready = (
@@ -1033,27 +1146,33 @@ def page(record: dict[str, Any], *, for_member: str = "", full: bool = False) ->
             if record.get("ready")
             else "what is ours is not yet in order"
         )
+        why = str(record.get("why") or "")
+        if brief:
+            why = _short(why, PAGE_OWN_FOUND)
         lines += [
             "",
             f"As {lead} last steered ({_when(str(record['reviewed_at']))}): {ready}."
             + (f" The work goes first to stage {focus['n']}, {focus['name']}." if focus else "")
-            + (f" {record.get('why')}" if record.get("why") else ""),
+            + (f" {why}" if why else ""),
         ]
     refused = [r for r in record.get("not_taken_up") or [] if isinstance(r, dict)]
+    if brief and not leads:
+        refused = [r for r in refused if str(r.get("who")) == for_member]
     if refused:
-        lines += [
-            "",
-            f"Told by {lead} and not taken up:",
-            *[f'- {r.get("who")}: "{r.get("told")}" — {r.get("why")}' for r in refused[-4:]],
-        ]
+        lines += ["", f"Told by {lead} and not taken up:"]
+        for r in refused[-4:]:
+            said, why = str(r.get("told")), str(r.get("why"))
+            if brief:
+                said, why = _short(said, PAGE_FOUND), _short(why, PAGE_OWN_FOUND)
+            lines.append(f'- {r.get("who")}: "{said}" — {why}')
     waits = _waits_standing(record)
     if waits and not full:
         # Said by several members in several wordings, one wait is one line:
         # the latest said of each person, about each set of numbered things.
-        told: dict[tuple[str, frozenset[str]], dict[str, Any]] = {}
+        said_of: dict[tuple[str, frozenset[str]], dict[str, Any]] = {}
         for w in waits:
-            told[(_norm(str(w.get("who"))), _refs(str(w.get("what"))))] = w
-        waits = list(told.values())[-PAGE_WAITS:]
+            said_of[(_norm(str(w.get("who"))), _refs(str(w.get("what"))))] = w
+        waits = list(said_of.values())[-PAGE_WAITS:]
     if waits:
         lines += [
             "",
@@ -1066,10 +1185,12 @@ def page(record: dict[str, Any], *, for_member: str = "", full: bool = False) ->
         ]
     later = [str(x) for x in record.get("later") or []]
     if later and not record.get("ready"):
+        # Whoever had the idea sees it is kept; the lead has each at length.
+        kept = [x[:200] for x in later[-5:]] if leads else [_short(x, 120) for x in later[-3:]]
         lines += [
             "",
             "Ideas for bringing more in, kept for when what is ours is in order:",
-            *[f"- {x[:200]}" for x in later[-5:]],
+            *[f"- {x}" for x in kept],
         ]
     return "\n".join(lines)
 
@@ -1429,7 +1550,8 @@ def guide() -> str:
         "## 🧭 The way to the end\n"
         "- `cortiva stage list` shows the way to the end of your mission, stage by stage: "
         "what was believed, what each member found when they looked, and where your lead "
-        "has the work going first.\n"
+        "has the work going first. What is yours is told there; the rest is named by "
+        "number, and `cortiva stage list --check <number>` writes any one out whole.\n"
         "- `cortiva stage found --stage <n> --check <k> --order <in-order|not-in-order|"
         'could-not-tell> --found "<what you saw, with figures and where each is from>" '
         '[--fix "<fault; fault>"] [--needs "<who>: <what they say yes to, and where it '
