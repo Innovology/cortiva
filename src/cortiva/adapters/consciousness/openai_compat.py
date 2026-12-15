@@ -245,6 +245,53 @@ class OpenAICompatibleAdapter:
             self._inflight -= 1
             self._sem.release()
 
+    async def _held_call(self, fn: Any, deadline_s: float) -> Any:
+        """Make one blocking request to the server, off the event loop, holding
+        an inference slot until the request itself is over.
+
+        The slot used to go back when the caller stopped waiting. A cycle cut
+        off by its guard after four minutes left its request with the server
+        for as long again; the slot went to the next caller; and the server,
+        which reads one prompt at a time and is never told a caller has gone,
+        was by then holding two requests, then three. It answered the ones
+        nobody was waiting for first, so every later caller waited past its own
+        limit and left too: 37 such requests on Mini-2 on 2026-12-15, the
+        server busy throughout, and no member answered for forty minutes.
+
+        Held this way the server never has more of this node's requests than
+        ``max_concurrency``, whoever has stopped waiting. A caller that gives
+        up while queued here was never sent, and leaves nothing behind.
+        """
+        gated = self._max_concurrency > 0
+        if gated:
+            if self._sem is None:
+                # Created here so it binds to the running event loop.
+                self._sem = asyncio.Semaphore(self._max_concurrency)
+            self._queued += 1
+            try:
+                await self._sem.acquire()
+            finally:
+                self._queued -= 1
+            self._inflight += 1
+        sem = self._sem
+
+        def _over(done: asyncio.Future[Any]) -> None:
+            if gated and sem is not None:
+                self._inflight -= 1
+                sem.release()
+            if not done.cancelled():
+                done.exception()  # read here: its caller may be gone
+
+        try:
+            request = asyncio.ensure_future(asyncio.to_thread(fn))
+        except BaseException:
+            if gated and sem is not None:
+                self._inflight -= 1
+                sem.release()
+            raise
+        request.add_done_callback(_over)
+        return await asyncio.wait_for(asyncio.shield(request), timeout=deadline_s + 15.0)
+
     def _get_client(self, agent_id: str = "") -> Any:
         """Return a client for the given agent.
 
@@ -364,31 +411,22 @@ class OpenAICompatibleAdapter:
         # belt-and-braces backstop (a cancelled wait_for can't kill the thread,
         # but the client timeout makes the thread return on its own).
         try:
-            async with self._inference_slot():
-                try:
-                    response = await asyncio.wait_for(
-                        asyncio.to_thread(
-                            lambda: client.chat.completions.create(
-                                timeout=deadline, **create_kwargs
-                            )
-                        ),
-                        timeout=deadline + 15.0,
-                    )
-                except Exception as exc:
-                    # A server that does not take the switch is asked the
-                    # ordinary way, and not offered the switch again.
-                    if not quick or "BadRequest" not in type(exc).__name__:
-                        raise
-                    self._quick_refused = True
-                    create_kwargs.pop("extra_body", None)
-                    response = await asyncio.wait_for(
-                        asyncio.to_thread(
-                            lambda: client.chat.completions.create(
-                                timeout=deadline, **create_kwargs
-                            )
-                        ),
-                        timeout=deadline + 15.0,
-                    )
+            try:
+                response = await self._held_call(
+                    lambda: client.chat.completions.create(timeout=deadline, **create_kwargs),
+                    deadline,
+                )
+            except Exception as exc:
+                # A server that does not take the switch is asked the
+                # ordinary way, and not offered the switch again.
+                if not quick or "BadRequest" not in type(exc).__name__:
+                    raise
+                self._quick_refused = True
+                create_kwargs.pop("extra_body", None)
+                response = await self._held_call(
+                    lambda: client.chat.completions.create(timeout=deadline, **create_kwargs),
+                    deadline,
+                )
         except Exception as exc:
             # Count only model-HEALTH failures (timeout / connection) toward the
             # breaker — a 4xx/validation error is a request problem, not a dead

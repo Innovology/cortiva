@@ -532,6 +532,88 @@ class TestOpenAICompatCircuitBreaker:
         client.chat.completions.create.assert_called_once()
 
     @pytest.mark.asyncio
+    async def test_a_caller_that_leaves_does_not_hand_its_place_on(self) -> None:
+        """The server has one of this node's requests at a time, whoever has
+        stopped waiting for it; the next is not sent until that one is over."""
+        import asyncio
+        import threading
+
+        adapter = self._adapter(max_concurrency=1)
+        still_reading = threading.Event()
+        sent: list[str] = []
+
+        def create(**kw: object) -> object:
+            sent.append(str(kw["messages"][-1]["content"])[:20])  # type: ignore[index]
+            if len(sent) == 1:
+                still_reading.wait(5)
+            return self._ok_response()
+
+        client = MagicMock()
+        client.chat.completions.create.side_effect = create
+        adapter._default_client = client
+
+        first = asyncio.create_task(adapter.think("a", "c", "first"))
+        for _ in range(200):
+            if sent:
+                break
+            await asyncio.sleep(0.01)
+        assert len(sent) == 1
+
+        first.cancel()  # its cycle is cut off; the server reads on
+        with pytest.raises(asyncio.CancelledError):
+            await first
+
+        second = asyncio.create_task(adapter.think("b", "c", "second"))
+        await asyncio.sleep(0.2)
+        assert len(sent) == 1, "the second was sent while the first was still with the server"
+        snap = adapter.perf_snapshot()
+        assert snap["inflight"] == 1
+        assert snap["queued"] == 1
+
+        still_reading.set()
+        answer = await asyncio.wait_for(second, 5)
+        assert len(sent) == 2
+        assert answer.content == "ok"
+        assert adapter.perf_snapshot()["inflight"] == 0
+
+    @pytest.mark.asyncio
+    async def test_a_caller_that_gives_up_in_the_queue_was_never_sent(self) -> None:
+        import asyncio
+        import threading
+
+        adapter = self._adapter(max_concurrency=1)
+        still_reading = threading.Event()
+        sent: list[int] = []
+
+        def create(**_kw: object) -> object:
+            sent.append(1)
+            if len(sent) == 1:
+                still_reading.wait(5)
+            return self._ok_response()
+
+        client = MagicMock()
+        client.chat.completions.create.side_effect = create
+        adapter._default_client = client
+
+        first = asyncio.create_task(adapter.think("a", "c", "first"))
+        for _ in range(200):
+            if sent:
+                break
+            await asyncio.sleep(0.01)
+        waiting = asyncio.create_task(adapter.think("b", "c", "second"))
+        await asyncio.sleep(0.1)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        assert adapter.perf_snapshot()["queued"] == 0
+
+        still_reading.set()
+        await asyncio.wait_for(first, 5)
+        await asyncio.sleep(0.05)
+        assert len(sent) == 1
+        assert adapter.perf_snapshot()["inflight"] == 0
+
+    @pytest.mark.asyncio
     async def test_per_request_timeout_is_passed_to_client(self) -> None:
         adapter = self._adapter(request_timeout=42.0)
         client = MagicMock()
