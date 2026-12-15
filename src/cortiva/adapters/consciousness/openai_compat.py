@@ -29,6 +29,51 @@ class ModelUnavailableError(RuntimeError):
     agents back off instead of all piling long waits onto a wedged server."""
 
 
+# Roughly what a prompt comes to in tokens, how fast a local model reads one,
+# and the longest anything waits for an answer.
+_CHARS_PER_TOKEN = 4.0
+_PREFILL_TPS = 150.0
+_MAX_DEADLINE_S = 900.0
+
+
+class PromptTooLargeError(ValueError):
+    """Raised without calling the model: reading the prompt alone would take
+    longer than anything waits for the answer.
+
+    Such a call cannot succeed, and sending it is worse than not sending it.
+    The caller gives up at its deadline while the server goes on reading, and a
+    local server has one worker: every other mind on the node waits behind a
+    prompt nobody is waiting for. On Mini-2 on 2026-12-13 three end-of-day
+    prompts of 212,000 to 472,000 tokens did this; the first ran the server out
+    of memory and the third left it spinning for 54 hours.
+    """
+
+
+def _reading_seconds(create_kwargs: dict[str, Any]) -> float:
+    """About how long a local model takes to read what *create_kwargs* sends."""
+    chars = sum(
+        len(str(m.get("content") or ""))
+        for m in (create_kwargs.get("messages") or [])
+        if isinstance(m, dict)
+    )
+    return chars / _CHARS_PER_TOKEN / _PREFILL_TPS
+
+
+def refuse_if_too_large(create_kwargs: dict[str, Any], agent_id: str = "") -> None:
+    """Raise :class:`PromptTooLargeError` for a prompt that cannot be read in time."""
+    reading_s = _reading_seconds(create_kwargs)
+    if reading_s <= _MAX_DEADLINE_S:
+        return
+    tokens = int(reading_s * _PREFILL_TPS)
+    message = (
+        f"not sent: a prompt of about {tokens:,} tokens takes the model about "
+        f"{reading_s / 60:.0f} minutes to read, and nothing waits longer than "
+        f"{_MAX_DEADLINE_S / 60:.0f} minutes for an answer"
+    )
+    logger.error("Prompt for %s %s", agent_id or "a member", message)
+    raise PromptTooLargeError(message)
+
+
 REFLECTION_SUFFIX_INSTRUCTIONS = """\
 
 After completing the task, you may optionally append a structured reflection \
@@ -271,6 +316,7 @@ class OpenAICompatibleAdapter:
         if tools:
             create_kwargs["tools"] = tools
             create_kwargs["tool_choice"] = "auto"
+        refuse_if_too_large(create_kwargs, agent_id)
         # A quick judgement is answered, not deliberated. A reasoning model
         # asked for one line spent its whole allowance thinking and returned
         # nothing (Mini-2, 2026-11-17: 6 s and an empty reply with thinking,

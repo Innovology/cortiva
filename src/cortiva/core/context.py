@@ -62,6 +62,31 @@ def _format_plan_status(task_queue: TaskQueue) -> str:
     )
 
 
+# What a day summary carries of each list. The counts above the lists are
+# always the whole day. The lists themselves are the newest items, one line
+# each: the summary is read by a mind at the end of its day, written into the
+# journal at every sleep and handed to the identity rewrite, and a day of
+# several hundred tasks, each listed with its full wording and its full error,
+# came to between half a megabyte and a megabyte (Mini-2, 2026-12-13: a
+# 472,000-token prompt that the local model died reading).
+_DAY_ITEMS = 30
+_DAY_ITEM_CHARS = 200
+
+
+def _one_line(text: object, limit: int = _DAY_ITEM_CHARS) -> str:
+    """The first line of *text* that says anything, cut to *limit* characters."""
+    line = next((ln.strip() for ln in str(text or "").splitlines() if ln.strip()), "")
+    return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
+
+
+def _newest(lines: list[str], limit: int = _DAY_ITEMS) -> str:
+    """The last *limit* of *lines* as text, saying how many came before them."""
+    if len(lines) <= limit:
+        return "".join(f"{ln}\n" for ln in lines)
+    earlier = len(lines) - limit
+    return f"- ({earlier} earlier, not listed)\n" + "".join(f"{ln}\n" for ln in lines[-limit:])
+
+
 class ContextBuilder:
     """Assembles priority-ordered, token-aware context for each lifecycle phase."""
 
@@ -260,12 +285,15 @@ class ContextBuilder:
             completed_tasks = [t for t in agent.task_queue.tasks if t.status == "done"]
             if completed_tasks:
                 summary += "\nCompleted:\n"
-                for t in completed_tasks:
-                    summary += f"- {t.description}\n"
+                summary += _newest([f"- {_one_line(t.description)}" for t in completed_tasks])
 
             if agent.task_queue.exceptions:
                 summary += "\nExceptions:\n"
-                for t in agent.task_queue.exceptions:
-                    summary += f"- {t.description}: {t.error}\n"
+                summary += _newest(
+                    [
+                        f"- {_one_line(t.description)}: {_one_line(t.error)}"
+                        for t in agent.task_queue.exceptions
+                    ]
+                )
 
         return summary

@@ -511,6 +511,27 @@ class TestOpenAICompatCircuitBreaker:
         assert adapter.perf_snapshot()["breaker_open"] is False
 
     @pytest.mark.asyncio
+    async def test_a_prompt_that_cannot_be_read_in_time_is_not_sent(self) -> None:
+        """Reading it alone would outlast every caller: the server is not asked,
+        and a request problem is not counted as the server being unwell."""
+        from cortiva.adapters.consciousness.openai_compat import PromptTooLargeError
+
+        adapter = self._adapter(breaker_threshold=1)
+        client = MagicMock()
+        client.chat.completions.create.return_value = self._ok_response()
+        adapter._default_client = client
+
+        with pytest.raises(PromptTooLargeError, match="not sent"):
+            await adapter.think("a", "c" * 1_000_000, "p")
+        client.chat.completions.create.assert_not_called()
+        assert adapter._breaker_fails == 0
+        assert adapter.perf_snapshot()["breaker_open"] is False
+
+        # The largest prompt the team sends in ordinary work goes through.
+        await adapter.think("a", "c" * 150_000, "p")
+        client.chat.completions.create.assert_called_once()
+
+    @pytest.mark.asyncio
     async def test_per_request_timeout_is_passed_to_client(self) -> None:
         adapter = self._adapter(request_timeout=42.0)
         client = MagicMock()

@@ -1500,8 +1500,12 @@ class Fabric:
             # Heavier identity synthesis (Living Summary rewrite) is paced to
             # ~once a day, so sleeping every few hours doesn't churn who the
             # agent is. When due, it regenerates from accumulated experience,
-            # including the day's session notes.
-            if self._identity_regen_due(agent):
+            # including the day's session notes. Not while the fabric is
+            # stopping: a restart is not the end of anyone's day, and the
+            # rewrite it started was still being read by the model, for a
+            # process that had exited, fourteen minutes into the next fabric's
+            # life (Mini-2, 2026-12-15).
+            if not getattr(self, "_stopping", False) and self._identity_regen_due(agent):
                 can_reflect = False
                 approval = None
                 if self.budget_manager:
@@ -1510,13 +1514,30 @@ class Fabric:
                 else:
                     can_reflect = agent.spend_consciousness()
                 if can_reflect:
-                    raw = await self.living_summary.regenerate(
-                        agent,
-                        day_summary,
-                        ground_truth="",
-                        frontier_reflect=self._frontier_identity_reflect,
-                    )
-                    if self.budget_manager and approval and approval.backend:
+                    # The rewrite is a ritual of the day's end, not a condition
+                    # of it. A rewrite that raised left its member REFLECTING,
+                    # a state nothing cycles and nothing wakes: one by one the
+                    # whole team stopped there and stayed for two days (Mini-2,
+                    # 2026-12-13). A failed rewrite is tried again at the next
+                    # sleep, and the member sleeps as they are.
+                    rewritten = True
+                    try:
+                        raw = await self.living_summary.regenerate(
+                            agent,
+                            day_summary,
+                            ground_truth="",
+                            frontier_reflect=self._frontier_identity_reflect,
+                        )
+                    except Exception as exc:
+                        rewritten = False
+                        raw = None
+                        logger.warning(
+                            "Agent %s sleeps as they are: the Living Summary rewrite failed (%s: %s)",
+                            agent_id,
+                            type(exc).__name__,
+                            exc,
+                        )
+                    if rewritten and self.budget_manager and approval and approval.backend:
                         self.budget_manager.record_usage(
                             agent_id,
                             approval.backend,
@@ -1531,8 +1552,9 @@ class Fabric:
                         # archive a bad regeneration is unrecoverable.
                         agent.archive_identity("identity")
                         agent.write_identity("identity", new_identity)
-                    self._mark_identity_regen(agent)
-                    logger.info(f"Agent {agent_id} synthesised Living Summary (daily)")
+                    if rewritten:
+                        self._mark_identity_regen(agent)
+                        logger.info(f"Agent {agent_id} synthesised Living Summary (daily)")
 
             # (Procedures removed 2026-06-16 — agents have Role &
             # Responsibilities + judgment, no self-written rulebook to
