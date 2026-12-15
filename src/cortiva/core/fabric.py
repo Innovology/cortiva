@@ -8880,6 +8880,64 @@ class Fabric:
             return None
         return min(mine, key=lambda t: owed[_task_key(t.description)] or "9")
 
+    _GITHUB_REOPENED_FILE = ".github_reopened.json"
+
+    def _github_reopened_kept(self) -> dict[str, dict[str, dict[str, Any]]]:
+        """For each step opened again after being ticked: the state GitHub
+        showed, how many times running it was opened with that state
+        unchanged, and until when it is left. Kept across a restart, so a
+        restart does not open again everything still owed."""
+        kept: dict[str, dict[str, dict[str, Any]]] | None = getattr(self, "_github_reopened", None)
+        if kept is not None:
+            return kept
+        try:
+            path = self.agents_dir / self._GITHUB_REOPENED_FILE
+            data = json.loads(path.read_text(encoding="utf-8"))
+            kept = data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            kept = {}
+        self._github_reopened = kept
+        placed: dict[str, dict[str, float]] = getattr(self, "_github_placed", {})
+        self._github_placed = placed
+        now = time.time()
+        for aid, rows in kept.items():
+            for key, row in (rows if isinstance(rows, dict) else {}).items():
+                until = float((row or {}).get("until") or 0.0)
+                if until > now:
+                    placed.setdefault(aid, {}).setdefault(key, until)
+        return kept
+
+    def _reopen_after(self, agent: Agent, w: dict[str, Any]) -> tuple[float, int]:
+        """(how long before a step ticked and still owed may be opened again,
+        how many times running it has now been opened with nothing changed
+        on GitHub). An hour the first time, as before, and twice as long each
+        time after, up to a day; a push or a new review starts it again.
+
+        Opened again every hour whatever had changed, one pull request whose
+        failing check only a product manager could clear was given back to
+        its author 56 times in five days, another to its reviewer 31 times:
+        333 times in all, one work session in six (Mini-2, 8 to 12 Dec
+        2026)."""
+        kept = self._github_reopened_kept()
+        rows = kept.setdefault(agent.id, {})
+        was = rows.get(w["key"]) or {}
+        stamp = str(w.get("since") or "")
+        same_state = bool(stamp) and str(was.get("since") or "") == stamp
+        times = int(was.get("times") or 0) + 1 if same_state else 1
+        wait = min(self._GITHUB_PLACE_EVERY_S * 2 ** (times - 1), self._GITHUB_STRUCK_EVERY_S)
+        now = time.time()
+        rows[w["key"]] = {"since": stamp, "times": times, "until": now + wait}
+        for key in [k for k, r in rows.items() if float(r.get("until") or 0.0) < now - 7 * 86400]:
+            rows.pop(key, None)
+        try:
+            path = self.agents_dir / self._GITHUB_REOPENED_FILE
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(kept, indent=1), encoding="utf-8")
+            tmp.replace(path)
+        except OSError:
+            logger.debug("could not keep what was reopened", exc_info=True)
+        return wait, times
+
     async def _place_what_github_waits_for(self, agent: Agent, *, leading: bool = True) -> bool:
         """Place the one step GitHub shows this person owes on an open pull
         request: a review, a second look after the author pushed, failing
@@ -8897,6 +8955,7 @@ class Fabric:
         waiting = await self._github_waiting(agent)
         if waiting is None:
             return leading and await self._place_the_oldest_wait_in_the_team(agent)
+        self._github_reopened_kept()
         placed_at: dict[str, dict[str, float]] = getattr(self, "_github_placed", {})
         self._github_placed = placed_at
         now = time.time()
@@ -8939,10 +8998,19 @@ class Fabric:
                 continue
             mine[w["key"]] = now + self._GITHUB_PLACE_EVERY_S
             if same:
-                # Ticked, and GitHub still shows it owed: opened again.
+                # Ticked, and GitHub still shows it owed: opened again, and
+                # less often each time nothing there has changed since.
+                wait, times = self._reopen_after(agent, w)
+                mine[w["key"]] = now + wait
                 same[0].status = "pending"
                 logger.info(
-                    "GitHub waits on %s: %s ticked and still owed, reopened", agent.id, w["key"]
+                    "GitHub waits on %s: %s ticked and still owed, reopened%s",
+                    agent.id,
+                    w["key"],
+                    ""
+                    if times < 2
+                    else f" (time {times} with nothing changed there; "
+                    f"next in {wait / 3600.0:.0f} h)",
                 )
                 self._tell_watcher(
                     agent,

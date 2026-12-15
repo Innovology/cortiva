@@ -167,6 +167,43 @@ async def test_ticked_while_github_still_shows_it_owed_it_is_opened_again_within
 
 
 @pytest.mark.asyncio
+async def test_ticked_and_still_owed_is_opened_again_less_often_while_nothing_changes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Mini-2, 8 to 12 December 2026: opened again every hour whatever had
+    changed, one pull request went back to its author 56 times in five days."""
+    import time as _time
+
+    owed = {**_AGAIN, "since": "2026-11-18T12:41:28Z"}
+    f, agent = _rig(tmp_path, monkeypatch, [owed])
+    await f._place_what_github_waits_for(agent)
+    item = next(t for t in agent.task_queue.tasks if "o/r#346" in t.description)
+    hour = f._GITHUB_PLACE_EVERY_S
+
+    async def ticked_then_looked_at_again() -> float:
+        item.status = "done"
+        f._github_placed["cto"].clear()  # the wait is over
+        assert await f._place_what_github_waits_for(agent) is True and item.status == "pending"
+        return f._github_placed["cto"][owed["key"]] - _time.time()
+
+    waits = [await ticked_then_looked_at_again() for _ in range(7)]
+    # An hour, as before; then twice as long each time, and never more than a day.
+    for got, want in zip(waits, [1, 2, 4, 8, 16, 24, 24], strict=True):
+        assert abs(got - want * hour) < 5.0
+    assert f._github_reopened_kept()["cto"][owed["key"]]["times"] == 7
+
+    # The author pushes: the state is new, and it starts again at an hour.
+    owed["since"] = "2026-11-19T09:00:00Z"
+    f._github_seen.clear()
+    assert abs(await ticked_then_looked_at_again() - hour) < 5.0
+
+    # A restart does not open again what was opened again before it.
+    again = Fabric(agents_dir=f.agents_dir, memory=InMemoryAdapter(), consciousness=f.consciousness)
+    again._github_reopened_kept()
+    assert again._github_placed["cto"][owed["key"]] > _time.time() + hour - 60.0
+
+
+@pytest.mark.asyncio
 async def test_a_clear_checklist_takes_what_github_waits_for_before_the_model_is_asked(
     tmp_path: Path, monkeypatch
 ) -> None:
