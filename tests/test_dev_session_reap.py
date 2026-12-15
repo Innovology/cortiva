@@ -183,3 +183,50 @@ async def test_a_finished_session_is_told_to_the_members_watcher(tmp_path: Path)
     assert seen["trail"] == ["Bash: gh pr checks 12", "Bash: git push"]
     assert seen["notes"] == [{"kind": "recovery", "text": "rerun replays the old body"}]
     assert f._watch_notes() == {}
+
+
+def test_the_reviewer_reads_the_report_against_what_the_session_ran(monkeypatch) -> None:
+    """Mini-2, 8 to 12 December 2026: left to find out for itself, the reviewer
+    ran 5,477 commands across 1,825 reviews and never once said the work was sound."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from cortiva.core.fabric import Fabric
+    from cortiva.skills.claude_code_deep_think import wrapper
+
+    asked: list[tuple[str, list[str]]] = []
+
+    def _review(prompt: str, *, timeout_s: float = 0.0, extra_args=None):
+        asked.append((prompt, list(extra_args or [])))
+        return SimpleNamespace(text="  LGTM \n")
+
+    monkeypatch.setattr(wrapper, "deep_think", _review)
+    fab = Fabric.__new__(Fabric)
+    steps = ["Bash: gh pr view 590 --json state,headRefOid", "Bash: gh pr checks 590"]
+    said = asyncio.run(
+        fab._slot_b_critique(
+            "Review PR #590", "Merged already; nothing to do.", None, "ORDERS", steps=steps
+        )
+    )
+    assert said == "LGTM"
+    prompt, args = asked[0]
+    # What was run is in front of it, in order, with the report and the task.
+    assert "Review PR #590" in prompt and "Merged already; nothing to do." in prompt
+    assert prompt.index("gh pr view 590") < prompt.index("gh pr checks 590")
+    # One turn, no tools of its own, and it may pass what is supported.
+    assert args == ["--max-turns", "1"] and "Use no tools" in prompt and "'LGTM'" in prompt
+    assert "nothing had changed and leaving it alone is sound" in prompt
+    assert prompt.rstrip().endswith("ORDERS")
+
+    # On the session's own model where that is known; and a session that ran nothing is told so.
+    asyncio.run(fab._slot_b_critique("Do it", "Done.", "opus", steps=[]))
+    prompt, args = asked[1]
+    assert args == ["--model", "opus", "--max-turns", "1"]
+    assert "Their session ran nothing" in prompt
+
+    # No reviewer to be had: no verdict, and the session's result stands.
+    def _down(*_a, **_k):
+        raise wrapper.DeepThinkError("no binary")
+
+    monkeypatch.setattr(wrapper, "deep_think", _down)
+    assert asyncio.run(fab._slot_b_critique("Do it", "Done.", None, steps=steps)) == ""

@@ -4666,7 +4666,11 @@ class Fabric:
         # producer's blind spots — verify with a different lineage than you
         # produced with.
         critique = await self._slot_b_critique(
-            task.description, final, model, self._mission_orders_for_hands(agent, report=False)
+            task.description,
+            final,
+            model,
+            self._mission_orders_for_hands(agent, report=False),
+            steps=trail[-_wa.MAX_STEPS_SEEN :],
         )
         # The debrief: the same session, still holding everything it did,
         # is asked for how it got there and what went wrong on the way.
@@ -4706,24 +4710,45 @@ class Fabric:
         outcome: str,
         model: str | None,
         orders: str = "",
+        *,
+        steps: list[str] | None = None,
     ) -> str:
         """Slot B: a Claude pass that challenges Slot A's output, on a model at
         least as capable as the one that produced it (``model`` = Slot A's; None
-        = the CLI default). One-line verdict, or '' if unavailable. Best-effort."""
+        = the CLI default). One-line verdict, or '' if unavailable. Best-effort.
+
+        It reads the report against what the session ran (``steps``), in one
+        turn and with no tools of its own. Asked only whether the work was
+        complete and left to find out, it went looking: 1,825 reviews in five
+        days ran 5,477 commands, most of them refused for want of an approval
+        nobody was there to give, and not one review said the work was sound.
+        Each cost more than many of the sessions it reviewed, and a session
+        records how it did a thing only where the reviewer does not dispute
+        it (Mini-2, 8 to 12 Dec 2026)."""
         try:
             from cortiva.skills.claude_code_deep_think.wrapper import deep_think
 
+            ran = "\n".join(f"- {str(step)[:300]}" for step in (steps or []) if str(step).strip())
+            shown = (
+                "What their session ran, in order (the commands and files, not what came "
+                f"back):\n{ran}"
+                if ran
+                else "Their session ran nothing: no command, no file, no call."
+            )
             res = await asyncio.to_thread(
                 deep_think,
                 (
                     "You are a senior reviewer. A colleague was asked to do this "
-                    f"task:\n{task_desc}\n\nThey report:\n{outcome}\n\n"
-                    "In ONE line: is this actually complete and correct? If "
-                    "something's missing, wrong, or unverified, say so plainly. "
-                    "If it's solid, reply 'LGTM'." + (f"\n\n{orders}" if orders else "")
+                    f"task:\n{task_desc}\n\nThey report:\n{outcome}\n\n{shown}\n\n"
+                    "In ONE line: does the report do what was asked, and does what they ran "
+                    "support it? Name what is claimed with no step behind it, or asked and "
+                    "not done. Finding that nothing had changed and leaving it alone is sound "
+                    "work when the steps show they looked. If the report follows from the "
+                    "steps and does what was asked, reply 'LGTM'. Use no tools and write no "
+                    "files: judge from what is above." + (f"\n\n{orders}" if orders else "")
                 ),
                 timeout_s=90.0,
-                extra_args=(["--model", model] if model else None),
+                extra_args=(["--model", model] if model else []) + ["--max-turns", "1"],
             )
             return (res.text or "").strip()[:300]
         except Exception:
