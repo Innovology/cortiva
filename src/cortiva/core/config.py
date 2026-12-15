@@ -294,6 +294,7 @@ def build_fabric(config: dict[str, Any]) -> Fabric:
     # --- Fabric ---
     heartbeat = config.get("fabric", {}).get("heartbeat_interval", 30)
     cycle_concurrency = config.get("fabric", {}).get("cycle_concurrency", 0)
+    steer_with_frontier = bool(config.get("fabric", {}).get("steer_with_frontier", False))
     budget = config.get("consciousness", {}).get("budget", {}).get("daily_limit", 1000)
 
     fabric = Fabric(
@@ -305,6 +306,7 @@ def build_fabric(config: dict[str, Any]) -> Fabric:
         terminal=terminal,
         heartbeat_interval=float(heartbeat),
         cycle_concurrency=int(cycle_concurrency or 0),
+        steer_with_frontier=steer_with_frontier,
         daily_consciousness_limit=int(budget),
         budget_manager=budget_manager,
         isolation=enforcer,

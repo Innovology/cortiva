@@ -911,6 +911,14 @@ def _when(iso: str) -> str:
 # line, and a member's own findings are theirs to read in full.
 PAGE_FOUND = 200
 PAGE_OWN_FOUND = 320
+# The lead, steering, is given more of each finding, and what her team has
+# put to her. A session opens a finding with when and where it looked; at 200
+# characters four findings that the form took every post read on her page as
+# "NOT IN ORDER ... the keys are still not set", and for three days she
+# steered, and told the mission's setter, that it took none (Mini-2, 12 to
+# 15 Dec 2026).
+PAGE_STEER_FOUND = 600
+PAGE_PUT_TO = 8
 PAGE_FAULTS = 5
 PAGE_OWN_FAULTS = 8
 PAGE_NEEDS = 2
@@ -992,6 +1000,46 @@ def _told_to(record: dict[str, Any], member: str) -> set[tuple[int, int]]:
     return set((ranked + not_theirs)[:PAGE_MEMBER_CHECKS])
 
 
+def put_to(record: dict[str, Any], who: str, limit: int = PAGE_PUT_TO) -> str:
+    """What the team has put to ``who`` and waits on their answer for, the
+    newest first: each ask once, however many checks it was made on, with
+    how often and since when. '' when nothing waits on them."""
+    rows: dict[str, dict[str, Any]] = {}
+    for st in record.get("stages") or []:
+        for c in st.get("checks") or []:
+            if c.get("order") in ("in order", "set aside"):
+                continue
+            for need in _needs_latest(c):
+                if not _waits_on(need, who):
+                    continue
+                at = str(need.get("at") or "")
+                row = rows.setdefault(_norm(str(need.get("what")))[:40], {"n": 0, "first": at})
+                row["n"] += 1
+                row["first"] = min(str(row["first"]), at)
+                if at >= str(row.get("at") or ""):
+                    row.update(
+                        at=at,
+                        by=need.get("by"),
+                        what=need.get("what"),
+                        where=f"{st['n']}.{c['k']}",
+                    )
+    if not rows:
+        return ""
+    lines = [
+        "Put to you by your team, and waiting on your answer (the newest first). Whoever's "
+        "yes it waits on is turned to it before anyone starts something new, and that is you:"
+    ]
+    for row in sorted(rows.values(), key=lambda r: str(r.get("at")), reverse=True)[:limit]:
+        again = f", put {row['n']} times since {_when(str(row['first']))}" if row["n"] > 1 else ""
+        lines.append(
+            f"- {row.get('by')}, {_when(str(row.get('at')))}, at {row.get('where')}{again}: "
+            f"{row.get('what')}"
+        )
+    if len(rows) > limit:
+        lines.append(f"- and {len(rows) - limit} asked earlier ({ONE_CHECK})")
+    return "\n".join(lines)
+
+
 def one(record: dict[str, Any], n: int, k: int = 0) -> str:
     """One stage, or one check of it, written out whole."""
     stage = stage_of(record, n)
@@ -1004,17 +1052,25 @@ def one(record: dict[str, Any], n: int, k: int = 0) -> str:
 
 
 def page(
-    record: dict[str, Any], *, for_member: str = "", full: bool = False, tail: bool = True
+    record: dict[str, Any],
+    *,
+    for_member: str = "",
+    full: bool = False,
+    tail: bool = True,
+    steering: bool = False,
 ) -> str:
     """The way to the end as it stands: what was believed, what was found.
     Held in view: what is in order is named by its number, what is not is
     told in a line. ``full`` writes every finding out whole. For a member
     the page is held short the whole way through: what is theirs and the
     latest where the work goes first are told, the rest is named. ``tail``
-    is what follows the stages: the steer, what waits, what is kept."""
+    is what follows the stages: the steer, what waits, what is kept.
+    ``steering`` is the page the lead steers from: more of each finding,
+    and where she last sent the work without the reason she gave for it."""
     lead = str(record.get("lead") or "the lead")
     brief = bool(for_member) and not full
     leads = not for_member or for_member == lead
+    told_to = PAGE_STEER_FOUND if steering else PAGE_FOUND
     told = _told_to(record, for_member) if brief else set()
     focus_n = int(record.get("focus") or 0)
     lines = [
@@ -1081,10 +1137,10 @@ def page(
                 found = (
                     c.get("found")
                     if full
-                    else _short(c.get("found"), PAGE_OWN_FOUND if own else PAGE_FOUND)
+                    else _short(c.get("found"), PAGE_OWN_FOUND if own else told_to)
                 )
                 if fixes and not full:
-                    fixes = _short(fixes, PAGE_FOUND)
+                    fixes = _short(fixes, told_to)
                 lines.append(
                     f"   - {st['n']}.{c['k']} {what} — {c.get('by') or who} looked "
                     f"{_when(str(c.get('at') or ''))}: {str(c['order']).upper()}. "
@@ -1109,7 +1165,7 @@ def page(
                 lines.append(
                     f"     Done by {need.get('by')} and waiting on a yes from "
                     f"{need.get('who')} since {_when(str(need.get('at') or ''))}: "
-                    f"{need.get('what') if full else _short(need.get('what'), PAGE_FOUND)}{yours}"
+                    f"{need.get('what') if full else _short(need.get('what'), told_to)}{yours}"
                 )
         if earlier and brief:
             lines.append(
@@ -1132,7 +1188,7 @@ def page(
             lines.append("   In order, or set aside: " + ", ".join(settled))
         could = [str(o) for o in st.get("own") or []] if opened else []
         if could and not full:
-            could = [_short(o, PAGE_FOUND) for o in could[-2:]]
+            could = [_short(o, told_to) for o in could[-2:]]
         if could:
             lines.append("   The team could itself, waiting on nobody: " + "; ".join(could))
     if not tail:
@@ -1146,7 +1202,10 @@ def page(
             if record.get("ready")
             else "what is ours is not yet in order"
         )
-        why = str(record.get("why") or "")
+        # Her own reason for the last steer is not part of what she steers
+        # from: given it back as part of the page, a lead repeated it word for
+        # word against four findings and two of her team telling her otherwise.
+        why = "" if steering else str(record.get("why") or "")
         if brief:
             why = _short(why, PAGE_OWN_FOUND)
         lines += [
@@ -1178,7 +1237,7 @@ def page(
             "",
             "Waiting on people outside the team (the lead carries these; nobody stops for them):",
             *[
-                f"- {w.get('who')}: {w.get('what') if full else _short(w.get('what'), PAGE_FOUND)}"
+                f"- {w.get('who')}: {w.get('what') if full else _short(w.get('what'), told_to)}"
                 + (f" — {w['stopped']}" if w.get("stopped") else "")
                 for w in waits[:6]
             ],
@@ -1264,7 +1323,7 @@ def review_prompt(
     parts = [
         _mission_line(mission),
         f"Your team:\n{_team_listed(team)}",
-        page(record),
+        page(record, steering=True),
     ]
     if asked.strip():
         parts.append(asked.strip())
@@ -1278,6 +1337,9 @@ def review_prompt(
         parts.append(f"How you closed the last stand-up:\n{said.strip()[:1500]}")
     if numbers.strip():
         parts.append(f"What the system reads today:\n{numbers.strip()}")
+    put = put_to(record, str(record.get("lead") or ""))
+    if put:
+        parts.append(put)
     parts.append(
         f"You steer. {PRINCIPLE} The work goes first to the stage, nearest the end, where "
         "what was found costs most. A stage that waits on someone outside the team does not "

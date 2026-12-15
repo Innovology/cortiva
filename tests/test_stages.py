@@ -810,3 +810,104 @@ def test_one_check_is_read_whole_by_its_number(tmp_path: Path, monkeypatch) -> N
     assert asyncio.run(fab._ipc_stage_list(token="t"))["text"].startswith(
         "## 🧭 The way to the end"
     )
+
+
+def test_the_lead_steers_from_what_was_put_to_her_not_from_her_last_reason(
+    tmp_path: Path,
+) -> None:
+    """Mini-2, 12 to 15 December 2026: for three days a lead steered, and told
+    the mission's setter, that the form took no submissions, against four
+    findings and two of her team telling her otherwise."""
+    record = _record()
+    st.save(tmp_path, {"m-1": record})
+    found = (
+        "3 Dec 09:10, read from the ledger's own export and from the bank's; nothing entered. "
+        + "The keys are still not set. " * 6
+        + "With no key the form takes every post: 86 arrived this week and none failed."
+    )
+    st.record_found(tmp_path, "m-1", 2, 1, "ana", order="not-in-order", found=found, now=T0)
+    for k, who in ((1, "lead (Lena) or the owner"), (2, "Lead")):
+        st.note_need(tmp_path, "m-1", 2, k, who, "set the three keys in the host", "ana", now=T0)
+    st.note_need(
+        tmp_path,
+        "m-1",
+        2,
+        1,
+        "lead (Lena)",
+        "the steer that the form takes nothing does not match what it shows",
+        "ben",
+        now=T0 + timedelta(hours=1),
+    )
+    st.note_need(tmp_path, "m-1", 3, 1, "the owner", "sign the mandate", "ben", now=T0)
+    st.record_review(
+        tmp_path,
+        "m-1",
+        {"ready": False, "focus": 2, "why": "The form is dropping every post.", "say": ""},
+        now=T0 + timedelta(hours=2),
+    )
+    kept = st.of(tmp_path, "m-1")
+    assert kept is not None
+
+    held, steering = st.page(kept), st.page(kept, steering=True)
+    # What a session found is read past where it says when and where it looked.
+    assert "takes every post" in steering and "takes every post" not in held
+    # Where she last sent the work is there; the reason she gave for it is not.
+    assert "The work goes first to stage 2" in steering
+    assert "dropping every post" in held and "dropping every post" not in steering
+
+    put = st.put_to(kept, "lead")
+    lines = put.splitlines()
+    assert lines[0].startswith("Put to you by your team, and waiting on your answer")
+    # The newest first; one ask made on two checks is told once, with how often.
+    assert lines[1].startswith("- ben, 3 Dec 10:00, at 2.1: the steer that the form takes nothing")
+    assert lines[2].startswith("- ana, 3 Dec 09:00, at 2.") and "put 2 times since" in lines[2]
+    assert len(lines) == 3 and "mandate" not in put
+    assert st.put_to(kept, "ben") == ""
+
+    prompt = st.review_prompt(MISSION, kept, [("lead", "Lena", "Lead")], {})
+    assert put in prompt and prompt.index(put) < prompt.index("You steer.")
+    assert "takes every post" in prompt and "dropping every post" not in prompt
+
+
+def test_a_steer_is_asked_of_the_frontier_model_where_the_operator_says_so(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from cortiva.skills.claude_code_deep_think import wrapper
+
+    fab, _mission, asked = _fabric(tmp_path, monkeypatch, {"You steer": "READY: NO\nFOCUS: 3\n"})
+    lead = fab.agents["lead"]
+    calls: list[tuple[str, list[str]]] = []
+
+    def frontier(text: str):
+        def _think(prompt: str, *, timeout_s: float = 0.0, extra_args=None):
+            calls.append((prompt, list(extra_args or [])))
+            if isinstance(text, Exception):
+                raise text
+            return SimpleNamespace(text=text, duration_s=10.0)
+
+        return _think
+
+    # Not said by the operator: her own mind, and nothing is launched.
+    monkeypatch.setattr(wrapper, "deep_think", frontier("READY: NO\nFOCUS: 2\n"))
+    assert asyncio.run(fab._steer_as(lead, "You steer.", "sys")) == "READY: NO\nFOCUS: 3\n"
+    assert calls == [] and len(asked) == 1
+
+    # Said: the frontier model is asked, told to use no tools, and its steer is taken.
+    fab.steer_with_frontier = True
+    assert asyncio.run(fab._steer_as(lead, "You steer.", "sys")) == "READY: NO\nFOCUS: 2\n"
+    assert len(calls) == 1 and len(asked) == 1
+    assert calls[0][0].startswith("sys\n\nYou steer.") and "Use no tools" in calls[0][0]
+    assert "--max-turns" in calls[0][1]
+
+    # It answers in another form (the week's allowance has run out): her own mind.
+    monkeypatch.setattr(wrapper, "deep_think", frontier("You've hit your weekly limit"))
+    assert asyncio.run(fab._steer_as(lead, "You steer.", "sys")) == "READY: NO\nFOCUS: 3\n"
+    assert len(asked) == 2
+
+    # It cannot be reached at all: her own mind.
+    monkeypatch.setattr(wrapper, "deep_think", frontier(wrapper.DeepThinkError("no binary")))
+    assert asyncio.run(fab._steer_as(lead, "You steer.", "sys")) == "READY: NO\nFOCUS: 3\n"
+    assert len(asked) == 3

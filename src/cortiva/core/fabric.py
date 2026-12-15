@@ -222,8 +222,12 @@ class Fabric:
         daily_consciousness_limit: int = 1000,
         budget_manager: ConsciousnessBudgetManager | None = None,
         isolation: NoIsolation | None = None,
+        steer_with_frontier: bool = False,
     ):
         self.agents_dir = Path(agents_dir)
+        # A lead's steer is asked of the frontier model where the operator has
+        # said so and there is one, and of her own mind otherwise.
+        self.steer_with_frontier = bool(steer_with_frontier)
         self.agents_dir.mkdir(parents=True, exist_ok=True)
 
         # Isolation enforcer
@@ -10264,6 +10268,61 @@ class Fabric:
         )
         return str(response.content or "")
 
+    _STEER_FRONTIER_TIMEOUT_S = 180.0
+
+    async def _steer_as(self, lead: Agent, prompt: str, system: str) -> str:
+        """The lead's steer. Where the operator has said so it is asked of the
+        frontier model first; her own mind is asked where there is none,
+        where it does not answer, and where it answers in another form.
+
+        The same steering question, rebuilt from a team's live record, was
+        put to both. The local model said the form took no submissions, as it
+        had for three days against what four of its team's sessions found,
+        in every form of the question, and took two to three minutes a time
+        with every other member waiting. The frontier model told the
+        mission's setter that no real lead had arrived, three times of three
+        once her team's corrections were in front of it, in ten seconds
+        (Mini-2, 15 Dec 2026)."""
+        from cortiva.core import stages as _st
+
+        if getattr(self, "steer_with_frontier", False):
+            try:
+                from cortiva.skills.claude_code_deep_think.wrapper import deep_think
+
+                asked = (
+                    f"{system}\n\n{prompt}\n\nUse no tools and write no files: everything "
+                    "you have to go on is above. Your whole reply is the lines asked for."
+                )
+                res = await asyncio.to_thread(
+                    lambda: deep_think(
+                        asked,
+                        timeout_s=self._STEER_FRONTIER_TIMEOUT_S,
+                        extra_args=["--model", "sonnet", "--max-turns", "1"],
+                    )
+                )
+                text = str(getattr(res, "text", "") or "")
+                if _st.parse_review(text)["focus"]:
+                    logger.info(
+                        "Stages: %s steered with the frontier model (%.0fs)",
+                        lead.id,
+                        float(getattr(res, "duration_s", 0.0) or 0.0),
+                    )
+                    return text
+                logger.warning(
+                    "Stages: the frontier model did not answer %s's steer in the form asked "
+                    "for (%s); her own mind is asked",
+                    lead.id,
+                    " ".join(text.split())[:120] or "nothing",
+                )
+            except Exception as exc:
+                logger.info(
+                    "Stages: no frontier model for %s's steer (%s: %s); her own mind is asked",
+                    lead.id,
+                    type(exc).__name__,
+                    " ".join(str(exc).split())[:160],
+                )
+        return await self._ponder_as(lead, prompt, system)
+
     def _stages_record_for(self, agent: Agent) -> tuple[dict[str, Any], dict[str, Any]] | None:
         """(mission, the way laid out for it) for the first of this agent's
         missions that has one."""
@@ -11292,7 +11351,7 @@ class Fabric:
         except Exception:
             logger.debug("no stand-up to steer from", exc_info=True)
         review = _st.parse_review(
-            await self._ponder_as(
+            await self._steer_as(
                 lead,
                 _st.review_prompt(
                     mission,
