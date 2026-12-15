@@ -6613,13 +6613,18 @@ class Fabric:
     )
     _SETTLED_REFS_MAX = 8
     _REF_OVER_TTL_S = 86400.0
+    # Reads are made where the fabric's one loop waits on them: a plan that
+    # names forty pull requests, each looked for in eight repositories, was
+    # two minutes of reading the first time it was read whole.
+    _SETTLED_READS_PER_PASS = 24
 
     def _strike_settled_refs(self, agent: Agent) -> int:
         """Strike, at plan time, a pending task that asks for something to be
         done to pull requests or issues that are all merged or closed
-        already. Asked of GitHub with the agent's own token, one read per
-        reference per hour, shared with the pass above. Returns how many
-        tasks were struck.
+        already. Asked of GitHub with the agent's own token and kept, shared
+        with the pass above; no more than a handful of new reads are made in
+        one pass, and a task whose references are not all known yet waits
+        for the next. Returns how many tasks were struck.
 
         Nothing reconciled a plan with what had since landed. In one
         afternoon 29 of a team's 98 work sessions, and 15 of 37 in one hour,
@@ -6670,7 +6675,12 @@ class Fabric:
             cache[key] = (now, {"repos": names})
             return names
 
+        reads = 0
+
         def _resolve(repo: str, num: str) -> dict[str, Any] | None:
+            """What GitHub says of it; ``None`` where it is not there.
+            Raises LookupError once this pass has read its share."""
+            nonlocal reads
             key = f"{repo}#{num}"
             hit = cache.get(key)
             if hit:
@@ -6678,6 +6688,9 @@ class Fabric:
                 over = hit[1] is None or str(hit[1].get("state")) == "closed"
                 if now - hit[0] < (self._REF_OVER_TTL_S if over else self._REF_CACHE_TTL_S):
                     return hit[1]
+            if reads >= self._SETTLED_READS_PER_PASS:
+                raise LookupError(key)
+            reads += 1
             owner, name = repo.split("/", 1)
             ref = read_github_ref({"owner": owner, "repo": name, "number": num}, token)
             out = ref if ref.get("status") == "read" else None
@@ -6710,11 +6723,16 @@ class Fabric:
                 continue
             ended: list[str] = []
             for repo, num in refs:
-                found_in = [
-                    (r, got)
-                    for r in ([repo] if repo else _repos())
-                    if (got := _resolve(r, num)) is not None
-                ]
+                try:
+                    found_in = [
+                        (r, got)
+                        for r in ([repo] if repo else _repos())
+                        if (got := _resolve(r, num)) is not None
+                    ]
+                except LookupError:
+                    # Not all known yet: the next pass reads on from here.
+                    ended = []
+                    break
                 if len(found_in) > 1:
                     # A bare number found in several places is hers in one of them.
                     found_in = [

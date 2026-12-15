@@ -141,6 +141,40 @@ def test_a_task_about_pull_requests_already_merged_or_closed_is_struck(
     assert fabric._strike_settled_refs(agent) == 0
 
 
+def test_the_settled_pass_reads_a_little_at_a_time(tmp_path, monkeypatch) -> None:
+    fabric, agent, _ = _rig(tmp_path, monkeypatch)
+    site = "Innovology/innovology.io"
+    reads: list[str] = []
+
+    def _read(ref, token, timeout=8.0):
+        reads.append(f"{ref['owner']}/{ref['repo']}#{ref['number']}")
+        return {
+            **ref,
+            "status": "read",
+            "kind": "pull request",
+            "state": "closed",
+            "merged": True,
+            "author": "samantha-innovology",
+            "title": "t",
+            "closed_at": "2026-12-09T10:00:00Z",
+        }
+
+    monkeypatch.setattr(grounding, "read_github_ref", _read)
+    monkeypatch.setattr(Fabric, "_SETTLED_READS_PER_PASS", 4)
+    agent.task_queue = TaskQueue(
+        tasks=[
+            Task(id=f"t{n}", description=f"Merge {site}#{n} on GitHub", status="pending")
+            for n in range(500, 510)
+        ]
+    )
+    # Four reads a pass: four struck, and the rest wait for the next.
+    assert fabric._strike_settled_refs(agent) == 4 and len(reads) == 4
+    assert fabric._strike_settled_refs(agent) == 4 and len(reads) == 8
+    assert fabric._strike_settled_refs(agent) == 2 and len(reads) == 10
+    # What was found closed is not asked about again.
+    assert fabric._strike_settled_refs(agent) == 0 and len(reads) == 10
+
+
 def test_references_are_read_once_an_hour(tmp_path, monkeypatch) -> None:
     fabric, agent, reads = _rig(tmp_path, monkeypatch)
     agent.task_queue = TaskQueue(tasks=[Task(id="a", description="Land PR #48")])
