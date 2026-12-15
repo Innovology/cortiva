@@ -1197,3 +1197,46 @@ def test_what_stood_still_in_one_members_hands_goes_to_a_colleagues(tmp_path: Pa
     check["who"] = "lead"
     assert fab._other_hands(team, check, lead="lead") is None
     assert asks.parse_still("no idea") is None and asks.parse_still("Nearer.") is False
+
+
+def test_a_mind_at_work_is_shown_the_head_of_its_list_and_how_much_more_there_is(
+    tmp_path: Path,
+) -> None:
+    """Mini-2, 15 December 2026: 231 open items, each cut to 420 characters,
+    were 27,000 of the 109,000 characters a member read to do one piece of work."""
+    from cortiva.core.agent import PLAN_VIEW_AT_WORK, Agent, plan_in_view
+
+    lines = ["# ana — Plan", ""]
+    for i in range(1, 61):
+        lines.append(f"- [ ] Open piece of work number {i} " + "with its wording " * 12)
+        if i == 3:
+            lines.append("  - [ ] a step under number 3 still to do")
+            lines.append("  - [x] a step under number 3 already done")
+        if i == 40:
+            lines.append("  - [ ] a step under number 40 still to do")
+        if i % 10 == 0:
+            lines.append(f"- [x] Finished piece of work beside number {i}")
+    plan = "\n".join(lines) + "\n"
+
+    whole = plan_in_view(plan)
+    head = plan_in_view(plan, open_limit=PLAN_VIEW_AT_WORK)
+    assert len(whole) > 2 * len(head) and len(head) < 6000
+    # The head of the list in its order, with what is open under each.
+    assert "number 1 " in head and f"number {PLAN_VIEW_AT_WORK} " in head
+    assert "a step under number 3 still to do" in head and "already done" not in head
+    # Further down: counted, with nothing of it or under it shown.
+    assert f"Open piece of work number {PLAN_VIEW_AT_WORK + 1} " not in head
+    assert "Open piece of work number 40 " not in head and "a step under number 40" not in head
+    assert f"… and {60 - PLAN_VIEW_AT_WORK} more open, further down your list" in head
+    assert "Last closed (1 earlier ones are in your record of work done):" in head
+    # A short list is shown whole, and nothing is said of more.
+    short = "# ana — Plan\n\n- [ ] one\n- [ ] two\n"
+    assert plan_in_view(short, open_limit=PLAN_VIEW_AT_WORK) == plan_in_view(short)
+    # Asked to write the list again, a mind still has all of it: what it leaves out is dropped.
+    assert "number 60 " in whole and "more open, further down" not in whole
+
+    agent = Agent(id="ana", directory=tmp_path / "ana")
+    agent.ensure_workspace()
+    agent.write_identity("plan", plan)
+    assert agent.plan_in_view(open_limit=PLAN_VIEW_AT_WORK) == head
+    assert agent.read_all_identity()["plan"] == whole

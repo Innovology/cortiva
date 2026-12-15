@@ -30,7 +30,15 @@ from cortiva.adapters.protocols import (
 )
 from cortiva.core import factory as _factory
 from cortiva.core import model_meter as _mm
-from cortiva.core.agent import Agent, AgentState, Task, TaskQueue, _parse_plan, _task_key
+from cortiva.core.agent import (
+    PLAN_VIEW_AT_WORK,
+    Agent,
+    AgentState,
+    Task,
+    TaskQueue,
+    _parse_plan,
+    _task_key,
+)
 from cortiva.core.approval import ApprovalQueue
 from cortiva.core.balancer import ClusterMetrics, CommunicationTracker
 from cortiva.core.budget import ConsciousnessBudgetManager
@@ -2218,6 +2226,9 @@ class Fabric:
             return
 
         identity = agent.read_all_identity()
+        if identity.get("plan"):
+            # At work on one thing: the head of the list, and how much more there is.
+            identity["plan"] = agent.plan_in_view(open_limit=PLAN_VIEW_AT_WORK)
         context = await self.context_builder.build_execution_context(
             agent,
             identity,

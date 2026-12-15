@@ -121,6 +121,13 @@ _STATUS_MARKERS_RE = re.compile(
 PLAN_VIEW_ITEM = 420
 PLAN_VIEW_CLOSED = 5
 PLAN_VIEW_CLOSED_ITEM = 140
+# At work on one thing, a mind is shown the head of its list and told how much
+# more there is. Four of five members held 53 to 273 open items; every one of
+# them, cut to 420 characters, was 27,000 of the 109,000 characters one member
+# read to do a single piece of work (Mini-2, 15 Dec 2026). A mind asked to
+# write its list again is still shown all of it: what it does not write
+# again is dropped.
+PLAN_VIEW_AT_WORK = 20
 
 _PLAN_ITEM_RE = re.compile(r"^[-*]\s*\[([ xX])\]\s*")
 
@@ -130,9 +137,12 @@ def plan_in_view(
     *,
     item: int = PLAN_VIEW_ITEM,
     closed: int = PLAN_VIEW_CLOSED,
+    open_limit: int | None = None,
 ) -> str:
     """The plan as a mind needs it in front of it: what is open, in the
-    order it is held, and the last few things closed."""
+    order it is held, and the last few things closed. With ``open_limit``
+    only that many open items from the head of the list are shown, each
+    with what is open under it, and the rest are counted."""
 
     def cut(line: str, limit: int) -> str:
         return line if len(line) <= limit else line[:limit].rstrip() + " …"
@@ -144,6 +154,8 @@ def plan_in_view(
     in_tail = False
     parent_open = True
     seen_item = False
+    open_heads = 0
+    further = 0
     for line in str(plan_text or "").splitlines():
         stripped = line.strip()
         if stripped.startswith("## ") and seen_item:
@@ -165,8 +177,14 @@ def plan_in_view(
             parent_open = not done
             if done:
                 settled.append(cut(stripped, PLAN_VIEW_CLOSED_ITEM))
-            else:
-                shown.append(cut(line, item))
+                continue
+            open_heads += 1
+            if open_limit is not None and open_heads > open_limit:
+                # Further down than a mind at work needs: counted, not shown.
+                parent_open = False
+                further += 1
+                continue
+            shown.append(cut(line, item))
         elif parent_open and not done:
             shown.append(cut(line, item))
     if not seen_item:
@@ -175,6 +193,8 @@ def plan_in_view(
         return whole if len(whole) <= 6000 else whole[:6000].rstrip() + "\n…\n"
     out = [*head]
     out += shown or ["(nothing open)"]
+    if further:
+        out.append(f"… and {further} more open, further down your list")
     if settled:
         out.append("")
         last = settled[-closed:] if closed > 0 else []
@@ -390,9 +410,9 @@ class Agent:
             parts["plan"] = plan_in_view(parts["plan"])
         return parts
 
-    def plan_in_view(self) -> str:
+    def plan_in_view(self, *, open_limit: int | None = None) -> str:
         """The plan as put in front of the agent's mind."""
-        return plan_in_view(self.read_identity("plan"))
+        return plan_in_view(self.read_identity("plan"), open_limit=open_limit)
 
     # ----- Workspace helpers -----
 
