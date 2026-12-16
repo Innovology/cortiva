@@ -17,6 +17,7 @@ import platform
 import re
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -4152,6 +4153,9 @@ class Fabric:
         # Falls through to the synchronous one-shot path below when disabled
         # (CORTIVA_DEV_SESSIONS=0) or for non-claude terminals.
         if self._dev_sessions_enabled:
+            # What the task names may have landed since it was written.
+            if await self._settled_before_session(agent, task):
+                return True
             return self._dispatch_dev_session(agent, task)
 
         # Build a prompt that includes agent identity context
@@ -6659,6 +6663,197 @@ class Fabric:
         self._ref_reader = threading.Thread(target=_work, name="cortiva-ref-reader", daemon=True)
         self._ref_reader.start()
 
+    def _acts_on_pulls(self, description: str) -> str:
+        """The task's own words, where it asks for something to be done to
+        pull requests or issues; empty where it does not, or starts from
+        their being settled."""
+        said = self._QUOTED_RE.sub(" ", description or "")
+        if self._ACTS_ON_PULL.search(said) and not self._STARTS_FROM_SETTLED.search(said):
+            return said
+        return ""
+
+    def _pulls_named(self, text: str) -> list[tuple[str | None, str]]:
+        """The pull requests and issues a task names, each with its
+        repository where the task gives one; [] where it names none, too
+        many, or a number that cannot be placed (it may be the one open)."""
+        from cortiva.core.grounding import GITHUB_REF_RE
+
+        refs: list[tuple[str | None, str]] = []
+        for m in GITHUB_REF_RE.finditer(text):
+            refs.append((f"{m.group('owner')}/{m.group('repo')}", m.group("number")))
+        for m in self._TASK_REF_RE.finditer(text):
+            refs.append((m.group("repo"), m.group("num")))
+        for m in self._LISTED_REF_RE.finditer(text):
+            refs.append((None, m.group("num")))
+        placed = {num for repo, num in refs if repo}
+        refs = [(repo, num) for repo, num in dict.fromkeys(refs) if repo or num not in placed]
+        if not refs or len(refs) > self._SETTLED_REFS_MAX:
+            return []
+        if not set(re.findall(r"#(\d{2,6})\b", text)) <= {num for _, num in refs}:
+            return []
+        return refs
+
+    def _repos_at_work(self, agent: Agent) -> set[str]:
+        """The repositories her plan names outright."""
+        tasks = agent.task_queue.tasks if agent.task_queue is not None else []
+        return {
+            m.group("repo")
+            for task in tasks
+            for m in self._TASK_REF_RE.finditer(task.description or "")
+            if m.group("repo")
+        }
+
+    @staticmethod
+    def _how_it_ended(found: dict[str, Any], where: str) -> str:
+        how = "was merged" if found.get("merged") else "was closed without merging"
+        try:
+            day = datetime.fromisoformat(str(found.get("closed_at")).replace("Z", "+00:00"))
+        except ValueError:
+            return f"{where} {how}"
+        return f"{where} {how} on {day.day} {day.strftime('%b')}"
+
+    def _all_ended(
+        self,
+        refs: list[tuple[str | None, str]],
+        get: Callable[[str, str], Any],
+        unread: object,
+        repos: list[str] | None,
+        token: str,
+        at_work: set[str],
+    ) -> list[str]:
+        """How each thing named ended; [] when one has not, cannot be
+        placed, or is not known yet. ``get`` says what GitHub said of one
+        (``None``: not there; ``unread``: not known)."""
+        from cortiva.core.grounding import github_login
+
+        ended: list[str] = []
+        known = True
+        login = ""
+        for repo, num in refs:
+            if not repo and repos is None:
+                known = False
+                continue
+            found_in: list[tuple[str, dict[str, Any]]] = []
+            for r in [repo] if repo else repos or []:
+                got = get(r, num)
+                if got is unread:
+                    known = False
+                elif got is not None:
+                    found_in.append((r, got))
+            if not known:
+                continue
+            if len(found_in) > 1:
+                # A bare number found in several places is the one she opened,
+                # or else the one where the rest of her plan is at work.
+                login = login or (github_login(token) or "").lower()
+                hers = [
+                    (r, got)
+                    for r, got in found_in
+                    if login and str(got.get("author") or "").lower() == login
+                ]
+                found_in = hers or [(r, got) for r, got in found_in if r in at_work]
+            if len(found_in) != 1 or str(found_in[0][1].get("state")) != "closed":
+                return []
+            ended.append(self._how_it_ended(found_in[0][1], f"{found_in[0][0]}#{num}"))
+        return ended if known else []
+
+    _SETTLED_AT_LAUNCH_S = 12.0
+
+    def _ended_now(
+        self, agent_id: str, token: str, refs: list[tuple[str | None, str]], at_work: set[str]
+    ) -> list[str]:
+        """How each thing named ended, asked of GitHub now; [] unless all
+        have. Run off the loop. What is kept as closed, or as not there, is
+        not asked again; what was open when last read is."""
+        from cortiva.core.grounding import _github_get, read_github_ref
+
+        cache: dict[str, tuple[float, dict[str, Any] | None]] = getattr(self, "_ref_cache", {})
+        self._ref_cache = cache
+        unread = object()
+
+        def _get(repo: str, num: str) -> Any:
+            now = time.monotonic()
+            hit = cache.get(f"{repo}#{num}")
+            if hit and now - hit[0] < self._REF_OVER_TTL_S:
+                if hit[1] is None or str(hit[1].get("state")) == "closed":
+                    return hit[1]
+            owner, name = repo.split("/", 1)
+            try:
+                ref = read_github_ref({"owner": owner, "repo": name, "number": num}, token)
+            except Exception:
+                return unread
+            got = ref if ref.get("status") == "read" else None
+            cache[f"{repo}#{num}"] = (time.monotonic(), got)
+            return got
+
+        repos: list[str] | None = None
+        if any(not repo for repo, _ in refs):
+            seen = cache.get(f"repos:{agent_id}")
+            if seen and time.monotonic() - seen[0] < self._REF_CACHE_TTL_S:
+                repos = list((seen[1] or {}).get("repos") or [])
+            else:
+                try:
+                    data = _github_get(
+                        "https://api.github.com/user/repos?per_page=30&sort=pushed", token, 8.0
+                    )
+                    repos = [str(r.get("full_name")) for r in data if r.get("full_name")][:8]
+                except Exception:
+                    return []
+                cache[f"repos:{agent_id}"] = (time.monotonic(), {"repos": repos})
+        return self._all_ended(refs, _get, unread, repos, token, at_work)
+
+    async def _settled_before_session(self, agent: Agent, task: Task) -> bool:
+        """Whether what *task* asks to be done to pull requests or issues
+        has ended already, asked of GitHub at the moment a session would be
+        bought for it. Where it has, the task is struck and no session is
+        launched.
+
+        The pass at plan time strikes from what one background reader has
+        kept, keeps an open pull request's state for an hour, and runs when
+        a plan is made. A team that merges inside the hour outruns it, and a
+        task that arrives between plans is never looked at. With that pass
+        alone, sessions begun on pull requests settled more than a day
+        before fell from 13 in 92 to 15 in 506; in the same day 68 of the
+        506 still began on pull requests already merged or closed, 32 of
+        them settled less than an hour before, and 60 of the 68 used two
+        tools or fewer (Mini-2, 15 to 16 Dec 2026)."""
+        from cortiva.core.grounding import agent_github_token
+
+        if task.status != "pending" or self._already_struck(task):
+            return False
+        said = self._acts_on_pulls(task.description or "")
+        refs = self._pulls_named(said) if said else []
+        if not refs:
+            return False
+        if self.dev_sessions.is_in_flight(agent.id, _task_key(task.description) or task.id):
+            return False
+        token = agent_github_token(agent.directory)
+        if not token:
+            return False
+        try:
+            ended = await asyncio.wait_for(
+                asyncio.to_thread(
+                    self._ended_now, agent.id, token, refs, self._repos_at_work(agent)
+                ),
+                timeout=self._SETTLED_AT_LAUNCH_S,
+            )
+        except Exception:  # noqa: BLE001 — GitHub slow or away: the session goes ahead
+            logger.debug("could not ask GitHub before a session for %s", agent.id, exc_info=True)
+            return False
+        if not ended:
+            return False
+        task.status = "skipped"
+        task.description = (
+            f"{task.description} *(struck: {'; '.join(ended)}: nothing is left to do there)*"
+        )
+        self._write_plan(agent)
+        logger.info(
+            "Agent %s: no session launched — what the task names is merged or closed already: %s",
+            agent.id,
+            task.description[:160],
+        )
+        return True
+
     def _strike_settled_refs(self, agent: Agent) -> int:
         """Strike, at plan time, a pending task that asks for something to be
         done to pull requests or issues that are all merged or closed
@@ -6676,14 +6871,14 @@ class Fabric:
         2026)."""
         if agent.task_queue is None:
             return 0
-        from cortiva.core.grounding import GITHUB_REF_RE, agent_github_token, github_login
+        from cortiva.core.grounding import agent_github_token
 
         asked: list[tuple[Any, str]] = []
         for t in agent.task_queue.tasks:
             if t.status != "pending" or self._already_struck(t):
                 continue
-            said = self._QUOTED_RE.sub(" ", t.description or "")
-            if self._ACTS_ON_PULL.search(said) and not self._STARTS_FROM_SETTLED.search(said):
+            said = self._acts_on_pulls(t.description or "")
+            if said:
                 asked.append((t, said))
         if not asked:
             return 0
@@ -6712,74 +6907,14 @@ class Fabric:
         repos: list[str] | None = None
         if seen and now - seen[0] < self._REF_CACHE_TTL_S:
             repos = list((seen[1] or {}).get("repos") or [])
-        login = ""
-        # The repositories her plan names outright.
-        at_work = {
-            m.group("repo")
-            for task in agent.task_queue.tasks
-            for m in self._TASK_REF_RE.finditer(task.description or "")
-            if m.group("repo")
-        }
-
-        def _ended(found: dict[str, Any], where: str) -> str:
-            how = "was merged" if found.get("merged") else "was closed without merging"
-            try:
-                day = datetime.fromisoformat(str(found.get("closed_at")).replace("Z", "+00:00"))
-            except ValueError:
-                return f"{where} {how}"
-            return f"{where} {how} on {day.day} {day.strftime('%b')}"
-
-        def _all_ended(refs: list[tuple[str | None, str]]) -> list[str]:
-            """How each thing named ended; [] when one has not, cannot be
-            placed, or is not known yet."""
-            nonlocal login
-            ended: list[str] = []
-            known = True
-            for repo, num in refs:
-                if not repo and repos is None:
-                    known = False
-                    continue
-                found_in: list[tuple[str, dict[str, Any]]] = []
-                for r in [repo] if repo else repos or []:
-                    got = _kept(r, num)
-                    if got is unread:
-                        known = False
-                    elif got is not None:
-                        found_in.append((r, got))
-                if not known:
-                    continue
-                if len(found_in) > 1:
-                    # A bare number found in several places is the one she opened,
-                    # or else the one where the rest of her plan is at work.
-                    login = login or (github_login(token) or "").lower()
-                    hers = [
-                        (r, got)
-                        for r, got in found_in
-                        if login and str(got.get("author") or "").lower() == login
-                    ]
-                    found_in = hers or [(r, got) for r, got in found_in if r in at_work]
-                if len(found_in) != 1 or str(found_in[0][1].get("state")) != "closed":
-                    return []
-                ended.append(_ended(found_in[0][1], f"{found_in[0][0]}#{num}"))
-            return ended if known else []
+        at_work = self._repos_at_work(agent)
 
         struck = 0
         for t, text in asked:
-            refs: list[tuple[str | None, str]] = []
-            for m in GITHUB_REF_RE.finditer(text):
-                refs.append((f"{m.group('owner')}/{m.group('repo')}", m.group("number")))
-            for m in self._TASK_REF_RE.finditer(text):
-                refs.append((m.group("repo"), m.group("num")))
-            for m in self._LISTED_REF_RE.finditer(text):
-                refs.append((None, m.group("num")))
-            placed = {num for repo, num in refs if repo}
-            refs = [(repo, num) for repo, num in dict.fromkeys(refs) if repo or num not in placed]
-            if not refs or len(refs) > self._SETTLED_REFS_MAX:
+            refs = self._pulls_named(text)
+            if not refs:
                 continue
-            # A number it could not place may be the one still open.
-            if not set(re.findall(r"#(\d{2,6})\b", text)) <= {num for _, num in refs}:
-                continue
-            ended = _all_ended(refs)
+            ended = self._all_ended(refs, _kept, unread, repos, token, at_work)
             if not ended:
                 continue
             t.status = "skipped"
