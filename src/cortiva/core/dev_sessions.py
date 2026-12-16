@@ -60,6 +60,14 @@ class DevSessionManager:
         # Tasks currently owned by a live session, so the cycle never
         # double-launches the same work.
         self._in_flight_tasks: dict[str, set[str]] = defaultdict(set)
+        # Set each time a session finishes: whoever paces the cycles waits on
+        # it, so finished work is taken up when it finishes and not at the
+        # next tick of a clock.
+        self.finished = asyncio.Event()
+
+    def has_completed(self, agent_id: str) -> bool:
+        """Whether a finished session of this agent waits to be reaped."""
+        return bool(self._completed.get(agent_id))
 
     def active_count(self, agent_id: str) -> int:
         return len(self._active.get(agent_id, ()))
@@ -101,6 +109,7 @@ class DevSessionManager:
                 )
             self._completed[agent_id].append(result)
             self._in_flight_tasks[agent_id].discard(task_id)
+            self.finished.set()
 
         task = asyncio.ensure_future(_wrapped())
         self._active[agent_id].add(task)

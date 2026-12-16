@@ -7,6 +7,7 @@ of the agent lifecycle: planning, execution, replanning, and reflection.
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import TYPE_CHECKING
 
@@ -60,6 +61,50 @@ def _format_plan_status(task_queue: TaskQueue) -> str:
         f"Total: {total}, Done: {done}, Pending: {pending}, "
         f"In-progress: {in_progress}, Exceptions: {exceptions}"
     )
+
+
+# What a day summary carries of each list. The counts above the lists are
+# always the whole day. The lists themselves are the newest items, one line
+# each: the summary is read by a mind at the end of its day, written into the
+# journal at every sleep and handed to the identity rewrite, and a day of
+# several hundred tasks, each listed with its full wording and its full error,
+# came to between half a megabyte and a megabyte (Mini-2, 2026-12-13: a
+# 472,000-token prompt that the local model died reading).
+_DAY_ITEMS = 30
+_DAY_ITEM_CHARS = 200
+
+
+def _one_line(text: object, limit: int = _DAY_ITEM_CHARS) -> str:
+    """The first line of *text* that says anything, cut to *limit* characters."""
+    line = next((ln.strip() for ln in str(text or "").splitlines() if ln.strip()), "")
+    return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
+
+
+# Where one part of a context ends and the next begins: the rule the fabric
+# puts between blocks, or a heading of the first two levels.
+_PART = re.compile(r"\n\n---\n\n|\n(?=#{1,2} )")
+
+
+def makeup(context: str, top: int = 8) -> str:
+    """What a context is made of: how long it is, and its largest parts,
+    each named by its first line."""
+    parts = [part for part in _PART.split(str(context or "")) if part.strip()]
+    sized = sorted(((len(part), _one_line(part, 48)) for part in parts), reverse=True)
+    told = "; ".join(f"{size:,} {name}" for size, name in sized[:top])
+    said = f"{len(str(context or '')):,} characters in {len(parts)} parts"
+    if not sized:
+        return said
+    rest = sized[top:]
+    more = f"; the other {len(rest)} are {sum(size for size, _ in rest):,}" if rest else ""
+    return f"{said}. The largest: {told}{more}"
+
+
+def _newest(lines: list[str], limit: int = _DAY_ITEMS) -> str:
+    """The last *limit* of *lines* as text, saying how many came before them."""
+    if len(lines) <= limit:
+        return "".join(f"{ln}\n" for ln in lines)
+    earlier = len(lines) - limit
+    return f"- ({earlier} earlier, not listed)\n" + "".join(f"{ln}\n" for ln in lines[-limit:])
 
 
 class ContextBuilder:
@@ -260,12 +305,15 @@ class ContextBuilder:
             completed_tasks = [t for t in agent.task_queue.tasks if t.status == "done"]
             if completed_tasks:
                 summary += "\nCompleted:\n"
-                for t in completed_tasks:
-                    summary += f"- {t.description}\n"
+                summary += _newest([f"- {_one_line(t.description)}" for t in completed_tasks])
 
             if agent.task_queue.exceptions:
                 summary += "\nExceptions:\n"
-                for t in agent.task_queue.exceptions:
-                    summary += f"- {t.description}: {t.error}\n"
+                summary += _newest(
+                    [
+                        f"- {_one_line(t.description)}: {_one_line(t.error)}"
+                        for t in agent.task_queue.exceptions
+                    ]
+                )
 
         return summary

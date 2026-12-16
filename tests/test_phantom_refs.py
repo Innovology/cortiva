@@ -83,6 +83,245 @@ def test_a_task_naming_someone_elses_or_a_nonexistent_pr_is_struck(tmp_path, mon
     assert by_id["e"].status == "pending"  # explicit repo, hers
 
 
+def test_a_task_about_pull_requests_already_merged_or_closed_is_struck(
+    tmp_path, monkeypatch
+) -> None:
+    fabric, agent, _ = _rig(tmp_path, monkeypatch)
+    site = "Innovology/innovology.io"
+    merged = {"state": "closed", "merged": True, "author": "samantha-innovology", "title": "t"}
+    known = {
+        (site, "490"): {**merged, "closed_at": "2026-12-08T14:54:00Z"},
+        (site, "481"): {**merged, "closed_at": "2026-12-09T22:18:00Z"},
+        (site, "580"): {**merged, "closed_at": "2026-12-12T10:00:00Z"},
+        (site, "472"): {**merged, "merged": False, "closed_at": "2026-12-10T07:32:00Z"},
+        (site, "584"): {**merged, "merged": False, "closed_at": "2026-12-12T19:12:00Z"},
+        (site, "575"): {**merged, "state": "open", "merged": False, "closed_at": ""},
+    }
+
+    def _read(ref, token, timeout=8.0):
+        hit = known.get((f"{ref['owner']}/{ref['repo']}", str(ref["number"])))
+        if not hit:
+            return {**ref, "status": "unreadable", "reason": "404"}
+        return {**ref, "status": "read", "kind": "pull request", **hit}
+
+    monkeypatch.setattr(grounding, "read_github_ref", _read)
+    lines = [
+        "Repair failing CI checks on PR #490 (ADR Lint, AC Lint)",
+        "Approve PM sign-off for PRs #472 and #481 by 17:00 UTC",
+        f"{site}#490 is yours and cannot land while its checks fail on GitHub",
+        "Review PR #575 and PR #490 before the stand-up",
+        "Review PR #490, then look at #575",
+        "Decide whether to reopen PR #584 and request an approval",
+        "Review the revenue reading now that PR #580 is merged",
+        "Review PR #999 for the new hero",
+        "Write the weekly article on AI governance",
+        "Send the outreach, but only after PR #490 merges",
+        'Another route to the same end: write to 50 founders. (The first way, "Review and '
+        'merge PR #490 to fix the form", is waiting on someone else; this does not wait.)',
+    ]
+    agent.task_queue = TaskQueue(
+        tasks=[Task(id=f"t{i}", description=d, status="pending") for i, d in enumerate(lines)]
+    )
+
+    # What GitHub says is read behind the loop: nothing is struck on what is not known yet.
+    assert fabric._strike_settled_refs(agent) == 0
+    fabric._ref_reader.join(10)
+    # Then where she can look is known, then what is there: each pass strikes what it can.
+    struck = fabric._strike_settled_refs(agent)
+    fabric._ref_reader.join(10)
+    struck += fabric._strike_settled_refs(agent)
+    assert struck == 3
+    tasks = agent.task_queue.tasks
+    assert [t.status for t in tasks] == ["skipped"] * 3 + ["pending"] * 8
+    # What ended, and when, is said where the mind will read it.
+    assert f"*(struck: {site}#490 was merged on 8 Dec: nothing is left to do there)*" in (
+        tasks[0].description
+    )
+    assert f"{site}#472 was closed without merging on 10 Dec; {site}#481 was merged on 9 Dec" in (
+        tasks[1].description
+    )
+    # One still open, a number it could not place, a task that starts from the merge
+    # or would undo the close, one it cannot read, one that names none, and one that
+    # only quotes another task: all stand.
+    assert all("struck" not in t.description for t in tasks[3:])
+    # Struck once: the pass does not go over its own work.
+    assert fabric._strike_settled_refs(agent) == 0
+
+
+def test_github_is_asked_again_at_the_moment_a_session_would_be_bought(
+    tmp_path, monkeypatch
+) -> None:
+    """A team that merges inside the hour outruns a pass made when the plan
+    is: in one day 68 of 506 sessions began on pull requests already merged
+    or closed, 32 of them settled less than an hour before (Mini-2, 15 to
+    16 Dec 2026)."""
+    import asyncio
+
+    fabric, agent, _ = _rig(tmp_path, monkeypatch)
+    site = "Innovology/innovology.io"
+    state = {"597": "open", "575": "open"}
+    reads: list[str] = []
+
+    def _read(ref, token, timeout=8.0):
+        num = str(ref["number"])
+        reads.append(f"{ref['owner']}/{ref['repo']}#{num}")
+        if f"{ref['owner']}/{ref['repo']}" != site or num not in state:
+            return {**ref, "status": "unreadable", "reason": "404"}
+        closed = state[num] == "closed"
+        return {
+            **ref,
+            "status": "read",
+            "kind": "pull request",
+            "state": state[num],
+            "merged": closed,
+            "closed_at": "2026-12-15T20:32:00Z" if closed else "",
+            "author": "amara-innovology",
+            "title": "t",
+        }
+
+    monkeypatch.setattr(grounding, "read_github_ref", _read)
+    launched: list[str] = []
+    fabric._dev_sessions_enabled = True
+    fabric._dispatch_dev_session = lambda a, t: launched.append(t.id) or True
+
+    class _Terminal:
+        async def is_available(self):
+            return True
+
+    fabric.terminal = _Terminal()
+    review = Task(id="r", description="Review PR #597 for final approval and merge")
+    after = Task(id="a", description="Read the lead figures now that PR #597 is merged")
+    both = Task(id="b", description="Review PR #597 and PR #575 before the stand-up")
+    agent.task_queue = TaskQueue(tasks=[review, after, both])
+
+    # Open when the task comes up: the session is launched, as before.
+    assert asyncio.run(fabric._execute_via_terminal(agent, review)) is True
+    assert launched == ["r"] and review.status == "pending"
+
+    # Merged since. Kept as open a minute ago, it is asked about again.
+    state["597"] = "closed"
+    before = len(reads)
+    assert asyncio.run(fabric._execute_via_terminal(agent, review)) is True
+    assert launched == ["r"] and review.status == "skipped"
+    assert f"*(struck: {site}#597 was merged on 15 Dec: nothing is left to do there)*" in (
+        review.description
+    )
+    assert len(reads) > before
+    # Work that starts from the merge, and work with one still open, go ahead.
+    assert asyncio.run(fabric._execute_via_terminal(agent, after)) is True
+    assert asyncio.run(fabric._execute_via_terminal(agent, both)) is True
+    assert launched == ["r", "a", "b"] and after.status == both.status == "pending"
+    # Closed is kept: the next task about it costs GitHub nothing.
+    again = Task(id="g", description=f"Fix the failing checks on {site}#597")
+    agent.task_queue.tasks.append(again)
+    before = len(reads)
+    assert asyncio.run(fabric._execute_via_terminal(agent, again)) is True
+    assert again.status == "skipped" and len(reads) == before
+
+
+def test_github_away_or_a_session_already_at_work_leaves_the_task_alone(
+    tmp_path, monkeypatch
+) -> None:
+    import asyncio
+
+    fabric, agent, _ = _rig(tmp_path, monkeypatch)
+
+    def _down(ref, token, timeout=8.0):
+        raise OSError("no route to host")
+
+    monkeypatch.setattr(grounding, "read_github_ref", _down)
+    task = Task(id="r", description="Review PR #597 for final approval and merge")
+    agent.task_queue = TaskQueue(tasks=[task])
+    assert asyncio.run(fabric._settled_before_session(agent, task)) is False
+    assert task.status == "pending" and "struck" not in task.description
+
+    merged = {"state": "closed", "merged": True, "closed_at": "2026-12-15T20:32:00Z"}
+    monkeypatch.setattr(
+        grounding,
+        "read_github_ref",
+        lambda ref, token, timeout=8.0: {**ref, "status": "read", "author": "a", **merged},
+    )
+    # A session that already owns the task is not undone from under it.
+    fabric.dev_sessions.is_in_flight = lambda agent_id, key: True
+    assert asyncio.run(fabric._settled_before_session(agent, task)) is False
+    assert task.status == "pending"
+
+
+def test_the_settled_pass_reads_behind_the_loop_and_once(tmp_path, monkeypatch) -> None:
+    fabric, agent, _ = _rig(tmp_path, monkeypatch)
+    site = "Innovology/innovology.io"
+    reads: list[str] = []
+
+    def _read(ref, token, timeout=8.0):
+        reads.append(f"{ref['owner']}/{ref['repo']}#{ref['number']}")
+        return {
+            **ref,
+            "status": "read",
+            "kind": "pull request",
+            "state": "closed",
+            "merged": True,
+            "author": "samantha-innovology",
+            "title": "t",
+            "closed_at": "2026-12-09T10:00:00Z",
+        }
+
+    monkeypatch.setattr(grounding, "read_github_ref", _read)
+    agent.task_queue = TaskQueue(
+        tasks=[
+            Task(id=f"t{n}", description=f"Merge {site}#{n} on GitHub", status="pending")
+            for n in range(500, 510)
+        ]
+    )
+    # The pass itself reads nothing: it asks for the reading and goes on.
+    assert fabric._strike_settled_refs(agent) == 0 and all(
+        t.status == "pending" for t in agent.task_queue.tasks
+    )
+    fabric._ref_reader.join(10)
+    assert len(reads) == 10
+    # The next pass strikes from what was read, and asks again of nothing.
+    assert fabric._strike_settled_refs(agent) == 10
+    assert fabric._strike_settled_refs(agent) == 0 and len(reads) == 10
+
+
+def test_a_bare_number_in_two_places_is_read_where_her_plan_is_at_work(
+    tmp_path, monkeypatch
+) -> None:
+    fabric, agent, _ = _rig(tmp_path, monkeypatch)
+    site, other = "Innovology/innovology.io", "Innovology/cortiva"
+    done = {"state": "closed", "merged": True, "author": "yuki-innovology", "title": "t"}
+    known = {
+        (site, "472"): {**done, "closed_at": "2026-12-10T07:32:00Z"},
+        (other, "472"): {**done, "state": "open", "merged": False, "closed_at": ""},
+        (site, "301"): {**done, "closed_at": "2026-12-01T07:00:00Z"},
+        (other, "301"): {**done, "state": "open", "merged": False, "closed_at": ""},
+    }
+
+    def _read(ref, token, timeout=8.0):
+        hit = known.get((f"{ref['owner']}/{ref['repo']}", str(ref["number"])))
+        if not hit:
+            return {**ref, "status": "unreadable", "reason": "404"}
+        return {**ref, "status": "read", "kind": "pull request", **hit}
+
+    monkeypatch.setattr(grounding, "read_github_ref", _read)
+
+    def _passes(lines: list[str]) -> list[str]:
+        agent.task_queue = TaskQueue(
+            tasks=[Task(id=f"t{i}", description=d, status="pending") for i, d in enumerate(lines)]
+        )
+        for _ in range(3):
+            fabric._strike_settled_refs(agent)
+            fabric._ref_reader.join(10)
+        return [t.status for t in agent.task_queue.tasks]
+
+    # Somebody else opened both #472s. Her plan is at work in one repository: it is that one.
+    assert _passes(["Approve PR #472 for sign-off", f"{site}#999 waits on your review"]) == [
+        "skipped",
+        "pending",
+    ]
+    # Nothing in her plan says where: it cannot be placed, and it stands.
+    assert _passes(["Approve PR #301 for sign-off"]) == ["pending"]
+
+
 def test_references_are_read_once_an_hour(tmp_path, monkeypatch) -> None:
     fabric, agent, reads = _rig(tmp_path, monkeypatch)
     agent.task_queue = TaskQueue(tasks=[Task(id="a", description="Land PR #48")])

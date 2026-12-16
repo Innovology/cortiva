@@ -726,6 +726,93 @@ class TestPlanVsReality:
         assert "Completion rate:" in summary
         assert "Replans:" in summary
 
+    @pytest.mark.asyncio
+    async def test_a_long_day_is_summarised_not_listed_whole(self, tmp_path: Path) -> None:
+        """Counts are the whole day; the lists are the newest, a line each."""
+        fabric = Fabric(
+            agents_dir=tmp_path / "agents",
+            memory=InMemoryAdapter(),
+            consciousness=MockConsciousness(),
+        )
+        fabric.register_agent("long-01")
+        agent = await fabric.wake("long-01")
+        assert agent.task_queue is not None
+        wording = "Review the change.\n" + "the setter's words in full " * 200
+        agent.task_queue.tasks = [
+            Task(id=f"t{i}", description=f"{i}: {wording}", status="done") for i in range(400)
+        ]
+        agent.task_queue.exceptions = [
+            Task(
+                id=f"x{i}",
+                description=f"x{i}: {wording}",
+                status="exception",
+                error="Traceback (most recent call last):\n" + "frame\n" * 500,
+            )
+            for i in range(300)
+        ]
+
+        summary = ContextBuilder.build_day_summary(agent)
+
+        assert "Total tasks: 400" in summary
+        assert "Completed: 400" in summary
+        assert "Exceptions: 300" in summary
+        assert "- (370 earlier, not listed)" in summary
+        assert "- (270 earlier, not listed)" in summary
+        assert "- 399: Review the change." in summary
+        assert "- 0: Review the change." not in summary
+        assert "the setter's words in full" not in summary
+        assert "- x299: Review the change.: Traceback (most recent call last):" in summary
+        assert "frame" not in summary
+        assert len(summary) < 10_000
+
+    @pytest.mark.asyncio
+    async def test_a_member_whose_rewrite_fails_still_sleeps(self, tmp_path: Path) -> None:
+        """A failed Living Summary rewrite is tried again at the next sleep; the
+        member is not left REFLECTING, where nothing cycles or wakes them."""
+        fabric = Fabric(
+            agents_dir=tmp_path / "agents",
+            memory=InMemoryAdapter(),
+            consciousness=MockConsciousness(),
+        )
+        fabric.register_agent("tired-01")
+        await fabric.wake("tired-01")
+
+        async def _fails(*_a: object, **_k: object) -> str:
+            raise ValueError("not sent: the prompt is too large")
+
+        fabric.living_summary.regenerate = _fails  # type: ignore[method-assign]
+
+        agent = await fabric.sleep("tired-01")
+
+        assert agent.state == AgentState.SLEEPING
+        assert fabric._identity_regen_due(agent)
+
+    @pytest.mark.asyncio
+    async def test_a_restart_is_not_the_end_of_anyones_day(self, tmp_path: Path) -> None:
+        """Members are put to sleep when the fabric stops; nobody's Living
+        Summary is rewritten for it, and the rewrite is still due afterwards."""
+        fabric = Fabric(
+            agents_dir=tmp_path / "agents",
+            memory=InMemoryAdapter(),
+            consciousness=MockConsciousness(),
+        )
+        fabric.register_agent("mid-01")
+        await fabric.wake("mid-01")
+        asked: list[str] = []
+
+        async def _records(agent: Agent, *_a: object, **_k: object) -> str:
+            asked.append(agent.id)
+            return "# Me"
+
+        fabric.living_summary.regenerate = _records  # type: ignore[method-assign]
+        fabric._stopping = True
+
+        agent = await fabric.sleep("mid-01")
+
+        assert asked == []
+        assert agent.state == AgentState.SLEEPING
+        assert fabric._identity_regen_due(agent)
+
 
 # ---------------------------------------------------------------------------
 # Full cycle tests

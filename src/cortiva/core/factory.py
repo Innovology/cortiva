@@ -259,6 +259,34 @@ def phrase_matches(phrase: str, description: str, *, strict: bool = False) -> bo
     return sum(1 for w in content if len(w) > 2) >= 2 and all(w in words for w in content)
 
 
+def answers_only_to(
+    station: Station, title: str, description: str, *, strict: bool = False
+) -> bool:
+    """Does this station take the task by nothing but the name of the mission?
+
+    A station called after its mission, listening for the mission's name,
+    takes every task that mentions the mission. Andre's 'lead-capture-mission'
+    listened for "lead capture mission" and submitted a made-up lead each
+    time it ran; on 26 November it took "Reply to Alex's email regarding site
+    visitor analytics to unblock the lead capture mission discussion", so
+    the founder's question was answered with one more entry and no reply
+    (Mini-2). A station answers to an act. Asked for by its own hyphenated
+    name it still runs: that is somebody choosing it."""
+    common = set(content_words(title)) | {"mission"}
+    name = station.name.strip().lower()
+    if "-" in name and name in (description or "").lower():
+        return False
+    named = content_words(name.replace("-", " ").replace("_", " "), drop_build_words=True)
+    if not named or any(w not in common for w in named):
+        return False
+    for pat in station.matches:
+        p = str(pat or "").strip()
+        beyond = p.startswith("/") or any(w not in common for w in content_words(p))
+        if beyond and phrase_matches(p, description, strict=strict):
+            return False
+    return True
+
+
 _FLOOR_WORK_RE = re.compile(
     r"factory/|run\.py|station\.yaml|^\W*build[_ ]station"
     r"|\b(?:write|code|fix|repair|debug|build|rebuild|test|tune)\b[^.\n]{0,40}\bstation\b",
@@ -288,6 +316,7 @@ class StationRun:
     at: float = field(default_factory=time.time)
     author: str = ""  # in the caller's ledger: whose station did this work
     used_by: str = ""  # in the builder's ledger: whose work her station did
+    weighed: bool = False  # its answer was weighed against the task and did it
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -351,6 +380,91 @@ def match(candidates: list[Station], description: str) -> Station | None:
 
 
 # --------------------------------------------------------------------------
+# Whether a run did the task
+# --------------------------------------------------------------------------
+
+
+def names_station(station: Station, description: str) -> bool:
+    """The task asks for this station by name ("Run lead-capture-ops"): what
+    the station answers is then what was asked for."""
+    name = str(station.name or "").strip().lower()
+    return "-" in name and name in (description or "").lower()
+
+
+def did_it_prompt(description: str, station: Station, summary: str) -> str:
+    """Asked of whoever's task a station took, before the task is closed: is
+    the task done by what the station answered?
+
+    A station that runs and exits clean had been taken as the task done. In
+    under three days five people had some 295 tasks closed that way. "Merge
+    PR #479", "Review and merge PR #472" and "Fix the lint failure on #470
+    and push" were each closed by a list of the open pull requests marked
+    "(dry run)" or by "Already in world: tracked in commitments"; the one
+    member whose approval every merge needs had her reviews closed by a
+    count of leads (Mini-2, 7 to 9 Dec 2026).
+
+    Put to the team's model on twelve of those answers, two runs each, it
+    said "not done" every time and named what was missing. On answers that
+    had done the task it said "done" to one that said what it changed, and
+    "not done" to "Directive filed to CTO: task-21": it errs toward the
+    task being done again by hand, and a station's answer has to say what
+    it did."""
+    purpose = " ".join(str(station.purpose or "").split())[:240]
+    return (
+        f'A task on your list was taken by a piece of automation, "{station.name}"'
+        + (f", built for this: {purpose}" if purpose else "")
+        + ".\n\n"
+        f"The task:\n{(description or '').strip()[:700]}\n\n"
+        f"What the automation answered:\n{(summary or 'ok').strip()[:500]}\n\n"
+        "Is the task done by this run: has the very thing the task asks for now been done "
+        "to the very thing it names? A report, a count, a list, a check or a dry run about "
+        "the same subject is not the task done, unless that is all the task asks for. "
+        "Something else being in order is not this being done.\n"
+        "Answer with one line and nothing else:\n"
+        "DONE\n"
+        "or\n"
+        "NOT DONE: <what the task asks for that this run did not do, in under twenty words>"
+    )
+
+
+# How a run that worked and did not do the task it took is kept.
+MISSED = "ran, and did not do the task"
+
+
+def _kind(description: str) -> str:
+    """A task's wording with its numbers taken out: the same step on another
+    day, or on the next item, is the same kind of task."""
+    return re.sub(r"\d+", "#", " ".join((description or "").lower().split()))[:_KEPT]
+
+
+def proven_on(station: Station, agent_dir: Path, description: str) -> bool:
+    """This station, as it stands, has done a task of this wording before and
+    its answer was weighed then: a step that recurs is weighed once, and runs
+    without a model ask from then on."""
+    kind, touched = _kind(description[:_KEPT]), _touched(station)
+    return any(
+        r.station == station.name
+        and r.ok
+        and r.weighed
+        and r.at >= touched
+        and _kind(r.description) == kind
+        for r in runs(agent_dir)
+    )
+
+
+def parse_did_it(answer: str) -> tuple[bool, str] | None:
+    """(done, what was not done) from the answer, or None when it says neither."""
+    for raw in str(answer or "").splitlines():
+        line = raw.strip().lstrip("-*• ").strip("*` ")
+        up = line.upper()
+        if up.startswith("NOT DONE"):
+            return False, line[8:].lstrip(" :—–-*`").strip("<>*` ")[:200]
+        if up.startswith("DONE"):
+            return True, ""
+    return None
+
+
+# --------------------------------------------------------------------------
 # The team floor
 # --------------------------------------------------------------------------
 
@@ -366,6 +480,46 @@ _TAKES_CALLER = re.compile(r"agent_dir|CORTIVA_AGENT_DIR")
 
 
 _TRIP_AFTER = 3
+_KEPT = 200  # how much of a task's wording a run record keeps
+
+
+def _touched(station: Station) -> float:
+    """When the station's code or manifest was last changed (0 if unreadable)."""
+    try:
+        return max(
+            f.stat().st_mtime for f in station.directory.iterdir() if f.suffix in (".py", ".yaml")
+        )
+    except (OSError, ValueError):
+        return 0.0
+
+
+def failing_unchanged(station: Station, agent_dir: Path) -> list[StationRun]:
+    """The builder's own runs of this station that failed, one after another,
+    since it last worked and since it was last changed — oldest first. Empty
+    when its last run worked, or when it has been changed since it failed."""
+    own = [r for r in runs(agent_dir) if r.station == station.name and not r.author]
+    own = [r for r in own if not r.used_by]
+    touched = _touched(station)
+    tail: list[StationRun] = []
+    for r in reversed(own):
+        if r.ok or r.at < touched:
+            break
+        tail.append(r)
+    return tail[::-1]
+
+
+def already_failed_on(station: Station, agent_dir: Path, task_id: str, description: str) -> bool:
+    """This station, as it stands, has already failed on this very task.
+
+    Andre's `lead-pipeline-verification` failed with the same 422 on one task
+    twelve times in two hours on 19 November 2026. The task was "Message yuki
+    … so I can adjust the lead-pipeline-verification station logic to resolve
+    the 422": his own answer to the failure, taken each time by the station
+    it was about."""
+    return any(
+        r.task_id == task_id and r.description == description[:_KEPT]
+        for r in failing_unchanged(station, agent_dir)
+    )
 
 
 def _tripped(station: Station, builder_dir: Path) -> bool:
@@ -616,7 +770,7 @@ async def run_station(
             return StationRun(
                 station=station.name,
                 task_id=task_id,
-                description=description[:200],
+                description=description[:_KEPT],
                 ok=False,
                 error=f"could not start: {exc}"[:300],
             )
@@ -635,7 +789,7 @@ async def run_station(
         return StationRun(
             station=station.name,
             task_id=task_id,
-            description=description[:200],
+            description=description[:_KEPT],
             ok=False,
             error=f"could not start: {exc}"[:300],
         )
@@ -651,7 +805,7 @@ async def run_station(
         return StationRun(
             station=station.name,
             task_id=task_id,
-            description=description[:200],
+            description=description[:_KEPT],
             ok=False,
             error=f"timed out after {station.timeout_s:.0f}s",
             seconds=round(time.monotonic() - started, 2),
@@ -664,7 +818,7 @@ async def run_station(
         return StationRun(
             station=station.name,
             task_id=task_id,
-            description=description[:200],
+            description=description[:_KEPT],
             ok=False,
             error=f"exit {proc.returncode}: {(err or out).strip()[-300:]}",
             seconds=seconds,
@@ -673,7 +827,7 @@ async def run_station(
         return StationRun(
             station=station.name,
             task_id=task_id,
-            description=description[:200],
+            description=description[:_KEPT],
             ok=False,
             error=f"no JSON result on stdout: {out.strip()[-200:]}",
             seconds=seconds,
@@ -682,7 +836,7 @@ async def run_station(
     return StationRun(
         station=station.name,
         task_id=task_id,
-        description=description[:200],
+        description=description[:_KEPT],
         ok=ok,
         summary=str(result.get("summary") or "")[:400],
         artifact=str(result.get("artifact") or "")[:300],
@@ -725,6 +879,27 @@ def runs(agent_dir: Path, *, since: float | None = None) -> list[StationRun]:
     return out
 
 
+def own_acts(agent_dirs: list[Path], *, since: float) -> list[tuple[str, int, str]]:
+    """What the team's own stations did since ``since``, as ``(station, runs
+    that worked, what it is for)``, most runs first.
+
+    The system holds this and a member looking at the business does not. On
+    Mini-2 the member whose station had submitted the site's form for a week
+    wrote "89 leads captured" under who is already here, and "74 people who
+    filled the form" (2026-11-26); two colleagues then planned to write to
+    them."""
+    count: dict[str, int] = {}
+    purpose: dict[str, str] = {}
+    for d in agent_dirs:
+        for st in stations(d):
+            purpose.setdefault(st.name, st.purpose)
+        for r in runs(d, since=since):
+            if r.ok and not r.used_by:
+                count[r.station] = count.get(r.station, 0) + 1
+    rows = [(name, n, " ".join(purpose.get(name, "").split())[:200]) for name, n in count.items()]
+    return sorted(rows, key=lambda row: (-row[1], row[0]))[:8]
+
+
 def _age_s(path: Path) -> float:
     try:
         return time.time() - path.stat().st_mtime
@@ -732,8 +907,26 @@ def _age_s(path: Path) -> float:
         return 0.0
 
 
+def _clock(at: float) -> str:
+    then = datetime.fromtimestamp(at)
+    return then.strftime("%H:%M") if then.date() == date.today() else then.strftime("%d %b %H:%M")
+
+
 def _midnight() -> float:
     return datetime.combine(date.today(), datetime.min.time()).timestamp()
+
+
+# How much of a long floor is told: this many stations in their own lines,
+# this many more by name, this many of the colleagues'; a purpose is cut here.
+FLOOR_TOLD = 8
+FLOOR_NAMED = 12
+FLOOR_THEIRS = 5
+FLOOR_PURPOSE = 240
+
+
+def _cut(text: object, limit: int) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
 def floor_report(
@@ -764,6 +957,9 @@ def floor_report(
     most_wanted = sorted((demand or {}).items(), key=lambda kv: -kv[1])[:3]
     asked_for = {name for name, n in most_wanted if n > 0}
     idle_hints = 3
+    # (how much it needs her, its name, its lines): a long floor is told from
+    # the top of this, and the rest of it is named.
+    floor: list[tuple[int, str, list[str]]] = []
     for st in all_stations:
         rows = [r for r in ledger if r.station == st.name and not r.author]
         mine = [r for r in rows if not r.used_by and r.at >= midnight]
@@ -779,8 +975,8 @@ def floor_report(
         else:
             state = "ready, shared with the team"
         line = (
-            f"- **{st.name}** ({state}): {st.purpose or 'no purpose written'} — "
-            f"today {len(mine)} run(s), {len(failed)} failed"
+            f"- **{st.name}** ({state}): {_cut(st.purpose, FLOOR_PURPOSE) or 'no purpose written'}"
+            f" — today {len(mine)} run(s), {len(failed)} failed"
         )
         if lent:
             by: dict[str, int] = {}
@@ -791,24 +987,45 @@ def floor_report(
             line += f"; built by you, it did colleagues' work {len(lent)} time(s) this week ({who})"
             if bad:
                 line += f", {bad} failed"
-        lines.append(line)
+        block = [line]
+        rank = 5 if st.ready else 2
+        if mine or lent:
+            rank = 3
         if failed:
             last = failed[-1]
-            lines.append(f"  last failure: {last.error[:160]} (task: {last.description[:60]})")
+            block.append(f"  last failure: {last.error[:160]} (task: {last.description[:60]})")
+            rank = 0
+        streak = failing_unchanged(st, agent_dir) if st.ready else []
+        if len(streak) > 1:
+            same = len({r.error for r in streak}) == 1
+            changed = _touched(st)
+            block.append(
+                f"  it has failed {len(streak)} times running since {_clock(streak[0].at)}"
+                + (", each time with that same failure" if same else "")
+                + (
+                    f"; its code was last changed {_clock(changed)}, before the first of them"
+                    if changed
+                    else ""
+                )
+                + ". A task it has already failed on is in your hands, not its."
+            )
+            rank = 0
         lent_failed = [r for r in lent if not r.ok]
         if lent_failed:
             last = lent_failed[-1]
-            lines.append(
+            block.append(
                 f"  last failure for {last.used_by}: {last.error[:160]} "
                 f"(task: {last.description[:60]})"
             )
+            rank = 0
         if st.ready and not rows and idle_hints and _age_s(st.directory / MANIFEST) > 86400:
             idle_hints -= 1
-            lines.append(
+            block.append(
                 "  never run — no task has arrived in the words it listens for "
                 f"({'; '.join(st.matches[:4]) or 'none'}). Put the wording your tasks "
                 "really arrive in into `matches` in its station.yaml."
             )
+            rank = min(rank, 4)
         wanted = (demand or {}).get(st.name, 0) if st.name in asked_for else 0
         if st.ready and problem and (wanted or st.shared):
             ask = (
@@ -818,21 +1035,47 @@ def floor_report(
             )
             # What is wrong with the code, not merely that the flag is off.
             why = _sharing_problem(st, opted_in=True) or problem
-            lines.append(
+            block.append(
                 f"  {ask}, but it cannot run for them: {why}. To put it on the team's floor "
                 "under your name, take `agent_dir` from the input and set `shared: true`."
             )
+            rank = min(rank, 1)
+        floor.append((rank, st.name, block))
+    # A short floor is told whole, in its own order. A long one tells what
+    # needs her first and names the rest: thirty-two stations, a dozen of them
+    # one idea built again under a new name, were 9,800 characters of every
+    # thought and every work session (Mini-2, 15 Dec 2026).
+    told_names = {name for _, name, _ in sorted(floor, key=lambda f: f[0])[:FLOOR_TOLD]}
+    for _, name, block in floor:
+        if name in told_names:
+            lines += block
+    rest = [name for _, name, _ in floor if name not in told_names]
+    if rest:
+        lines.append(
+            f"- …and {len(rest)} more of yours with nothing to tell today (each one's "
+            "purpose is in its station.yaml): "
+            + ", ".join(rest[:FLOOR_NAMED])
+            + (f", and {len(rest) - FLOOR_NAMED} others" if len(rest) > FLOOR_NAMED else "")
+        )
     if theirs:
         lines += ["", "### Stations your colleagues built that take your work", ""]
-        for st in theirs[:8]:
+        ran: list[tuple[int, int, str]] = []
+        for st in theirs:
             for_me = [r for r in ledger if r.station == st.name and r.author == st.author and r.ok]
             today = sum(1 for r in for_me if r.at >= midnight)
-            lines.append(
-                f"- **{st.name}** — built by {st.author}: {st.purpose or 'no purpose written'}"
-                f" — ran for you {today} time(s) today, {len(for_me)} in all"
+            ran.append(
+                (
+                    -len(for_me),
+                    len(ran),
+                    f"- **{st.name}** — built by {st.author}: "
+                    f"{_cut(st.purpose, FLOOR_PURPOSE) or 'no purpose written'}"
+                    f" — ran for you {today} time(s) today, {len(for_me)} in all",
+                )
             )
-        if len(theirs) > 8:
-            lines.append(f"- …and {len(theirs) - 8} more")
+        # Those that have taken her work come first.
+        lines += [text for _, _, text in sorted(ran)[:FLOOR_THEIRS]]
+        if len(theirs) > FLOOR_THEIRS:
+            lines.append(f"- …and {len(theirs) - FLOOR_THEIRS} more")
     for text in told[-4:]:
         lines.append("")
         lines.append(f"Note: {text}")

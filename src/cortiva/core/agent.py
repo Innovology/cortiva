@@ -111,6 +111,105 @@ _STATUS_MARKERS_RE = re.compile(
 )
 
 
+# How much of its own list a mind is shown: every open item, known by its
+# first words, and the last few closed. The plan file is also where the
+# queue is kept between wakes, so it holds every item ever finished; put
+# whole in front of the model, four members' lists ran to 300,000-525,000
+# characters, a thought took longer than the cycle allowed, and for an hour
+# nobody's thought finished at all (Mini-2, 7 Dec 2026). What was finished
+# is in the record of work done, not in the list of what to do.
+PLAN_VIEW_ITEM = 420
+PLAN_VIEW_CLOSED = 5
+PLAN_VIEW_CLOSED_ITEM = 140
+# At work on one thing, a mind is shown the head of its list and told how much
+# more there is. Four of five members held 53 to 273 open items; every one of
+# them, cut to 420 characters, was 27,000 of the 109,000 characters one member
+# read to do a single piece of work (Mini-2, 15 Dec 2026). A mind asked to
+# write its list again is still shown all of it: what it does not write
+# again is dropped.
+PLAN_VIEW_AT_WORK = 20
+
+_PLAN_ITEM_RE = re.compile(r"^[-*]\s*\[([ xX])\]\s*")
+
+
+def plan_in_view(
+    plan_text: str,
+    *,
+    item: int = PLAN_VIEW_ITEM,
+    closed: int = PLAN_VIEW_CLOSED,
+    open_limit: int | None = None,
+) -> str:
+    """The plan as a mind needs it in front of it: what is open, in the
+    order it is held, and the last few things closed. With ``open_limit``
+    only that many open items from the head of the list are shown, each
+    with what is open under it, and the rest are counted."""
+
+    def cut(line: str, limit: int) -> str:
+        return line if len(line) <= limit else line[:limit].rstrip() + " …"
+
+    head: list[str] = []
+    shown: list[str] = []
+    settled: list[str] = []
+    tail: list[str] = []
+    in_tail = False
+    parent_open = True
+    seen_item = False
+    open_heads = 0
+    further = 0
+    for line in str(plan_text or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("## ") and seen_item:
+            in_tail = True
+        if in_tail:
+            tail.append(cut(line, item))
+            continue
+        box = _PLAN_ITEM_RE.match(stripped)
+        indent = len(line) - len(line.lstrip())
+        if box is None:
+            if not seen_item:
+                head.append(line)
+            elif parent_open and stripped:
+                shown.append(cut(line, item))
+            continue
+        seen_item = True
+        done = box.group(1) in "xX" or "*(skipped)*" in stripped or "*(struck:" in stripped
+        if indent == 0:
+            parent_open = not done
+            if done:
+                settled.append(cut(stripped, PLAN_VIEW_CLOSED_ITEM))
+                continue
+            open_heads += 1
+            if open_limit is not None and open_heads > open_limit:
+                # Further down than a mind at work needs: counted, not shown.
+                parent_open = False
+                further += 1
+                continue
+            shown.append(cut(line, item))
+        elif parent_open and not done:
+            shown.append(cut(line, item))
+    if not seen_item:
+        # Not a checklist: nothing to tell open from closed by.
+        whole = str(plan_text or "")
+        return whole if len(whole) <= 6000 else whole[:6000].rstrip() + "\n…\n"
+    out = [*head]
+    out += shown or ["(nothing open)"]
+    if further:
+        out.append(f"… and {further} more open, further down your list")
+    if settled:
+        out.append("")
+        last = settled[-closed:] if closed > 0 else []
+        more = len(settled) - len(last)
+        out.append(
+            "Last closed"
+            + (f" ({more} earlier ones are in your record of work done)" if more else "")
+            + ":"
+        )
+        out += last
+    if tail:
+        out += ["", tail[0], *tail[1:][-8:]]
+    return "\n".join(out).strip() + "\n"
+
+
 def _parse_plan(plan_text: str) -> TaskQueue:
     """Parse plan markdown into a TaskQueue.
 
@@ -303,8 +402,17 @@ class Agent:
         return sorted(history_dir.glob(f"{file_key}-*.md"))
 
     def read_all_identity(self) -> dict[str, str]:
-        """Read all identity files into a dict."""
-        return {key: self.read_identity(key) for key in IDENTITY_FILES}
+        """Read all identity files into a dict, for putting in front of the
+        agent's own mind: the plan is given as it is held in view (see
+        ``plan_in_view``). ``read_identity("plan")`` is the whole file."""
+        parts = {key: self.read_identity(key) for key in IDENTITY_FILES}
+        if parts.get("plan"):
+            parts["plan"] = plan_in_view(parts["plan"])
+        return parts
+
+    def plan_in_view(self, *, open_limit: int | None = None) -> str:
+        """The plan as put in front of the agent's mind."""
+        return plan_in_view(self.read_identity("plan"), open_limit=open_limit)
 
     # ----- Workspace helpers -----
 

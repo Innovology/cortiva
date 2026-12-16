@@ -29,6 +29,51 @@ class ModelUnavailableError(RuntimeError):
     agents back off instead of all piling long waits onto a wedged server."""
 
 
+# Roughly what a prompt comes to in tokens, how fast a local model reads one,
+# and the longest anything waits for an answer.
+_CHARS_PER_TOKEN = 4.0
+_PREFILL_TPS = 150.0
+_MAX_DEADLINE_S = 900.0
+
+
+class PromptTooLargeError(ValueError):
+    """Raised without calling the model: reading the prompt alone would take
+    longer than anything waits for the answer.
+
+    Such a call cannot succeed, and sending it is worse than not sending it.
+    The caller gives up at its deadline while the server goes on reading, and a
+    local server has one worker: every other mind on the node waits behind a
+    prompt nobody is waiting for. On Mini-2 on 2026-12-13 three end-of-day
+    prompts of 212,000 to 472,000 tokens did this; the first ran the server out
+    of memory and the third left it spinning for 54 hours.
+    """
+
+
+def _reading_seconds(create_kwargs: dict[str, Any]) -> float:
+    """About how long a local model takes to read what *create_kwargs* sends."""
+    chars = sum(
+        len(str(m.get("content") or ""))
+        for m in (create_kwargs.get("messages") or [])
+        if isinstance(m, dict)
+    )
+    return chars / _CHARS_PER_TOKEN / _PREFILL_TPS
+
+
+def refuse_if_too_large(create_kwargs: dict[str, Any], agent_id: str = "") -> None:
+    """Raise :class:`PromptTooLargeError` for a prompt that cannot be read in time."""
+    reading_s = _reading_seconds(create_kwargs)
+    if reading_s <= _MAX_DEADLINE_S:
+        return
+    tokens = int(reading_s * _PREFILL_TPS)
+    message = (
+        f"not sent: a prompt of about {tokens:,} tokens takes the model about "
+        f"{reading_s / 60:.0f} minutes to read, and nothing waits longer than "
+        f"{_MAX_DEADLINE_S / 60:.0f} minutes for an answer"
+    )
+    logger.error("Prompt for %s %s", agent_id or "a member", message)
+    raise PromptTooLargeError(message)
+
+
 REFLECTION_SUFFIX_INSTRUCTIONS = """\
 
 After completing the task, you may optionally append a structured reflection \
@@ -200,6 +245,53 @@ class OpenAICompatibleAdapter:
             self._inflight -= 1
             self._sem.release()
 
+    async def _held_call(self, fn: Any, deadline_s: float) -> Any:
+        """Make one blocking request to the server, off the event loop, holding
+        an inference slot until the request itself is over.
+
+        The slot used to go back when the caller stopped waiting. A cycle cut
+        off by its guard after four minutes left its request with the server
+        for as long again; the slot went to the next caller; and the server,
+        which reads one prompt at a time and is never told a caller has gone,
+        was by then holding two requests, then three. It answered the ones
+        nobody was waiting for first, so every later caller waited past its own
+        limit and left too: 37 such requests on Mini-2 on 2026-12-15, the
+        server busy throughout, and no member answered for forty minutes.
+
+        Held this way the server never has more of this node's requests than
+        ``max_concurrency``, whoever has stopped waiting. A caller that gives
+        up while queued here was never sent, and leaves nothing behind.
+        """
+        gated = self._max_concurrency > 0
+        if gated:
+            if self._sem is None:
+                # Created here so it binds to the running event loop.
+                self._sem = asyncio.Semaphore(self._max_concurrency)
+            self._queued += 1
+            try:
+                await self._sem.acquire()
+            finally:
+                self._queued -= 1
+            self._inflight += 1
+        sem = self._sem
+
+        def _over(done: asyncio.Future[Any]) -> None:
+            if gated and sem is not None:
+                self._inflight -= 1
+                sem.release()
+            if not done.cancelled():
+                done.exception()  # read here: its caller may be gone
+
+        try:
+            request = asyncio.ensure_future(asyncio.to_thread(fn))
+        except BaseException:
+            if gated and sem is not None:
+                self._inflight -= 1
+                sem.release()
+            raise
+        request.add_done_callback(_over)
+        return await asyncio.wait_for(asyncio.shield(request), timeout=deadline_s + 15.0)
+
     def _get_client(self, agent_id: str = "") -> Any:
         """Return a client for the given agent.
 
@@ -271,11 +363,20 @@ class OpenAICompatibleAdapter:
         if tools:
             create_kwargs["tools"] = tools
             create_kwargs["tool_choice"] = "auto"
+        refuse_if_too_large(create_kwargs, agent_id)
         # A quick judgement is answered, not deliberated. A reasoning model
         # asked for one line spent its whole allowance thinking and returned
         # nothing (Mini-2, 2026-11-17: 6 s and an empty reply with thinking,
         # 0.2 s and the answer without).
         quick = bool(metadata and metadata.get("quick")) and not self._quick_refused
+        # Some questions are to be pondered, not answered. Asked how else to
+        # reach an end, the same model answered in five seconds with the
+        # thinking off and proposed entering the result itself; given two
+        # minutes to think, all five members named a way of reaching real
+        # people (Mini-2, 2026-11-20). A pondered call is given the time, and
+        # being slow is not counted as the server being unwell.
+        ponder = bool(metadata and metadata.get("ponder"))
+        deadline = self._request_timeout_s * (4.0 if ponder else 1.0)
         if quick:
             create_kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
 
@@ -310,40 +411,30 @@ class OpenAICompatibleAdapter:
         # belt-and-braces backstop (a cancelled wait_for can't kill the thread,
         # but the client timeout makes the thread return on its own).
         try:
-            async with self._inference_slot():
-                try:
-                    response = await asyncio.wait_for(
-                        asyncio.to_thread(
-                            lambda: client.chat.completions.create(
-                                timeout=self._request_timeout_s, **create_kwargs
-                            )
-                        ),
-                        timeout=self._request_timeout_s + 15.0,
-                    )
-                except Exception as exc:
-                    # A server that does not take the switch is asked the
-                    # ordinary way, and not offered the switch again.
-                    if not quick or "BadRequest" not in type(exc).__name__:
-                        raise
-                    self._quick_refused = True
-                    create_kwargs.pop("extra_body", None)
-                    response = await asyncio.wait_for(
-                        asyncio.to_thread(
-                            lambda: client.chat.completions.create(
-                                timeout=self._request_timeout_s, **create_kwargs
-                            )
-                        ),
-                        timeout=self._request_timeout_s + 15.0,
-                    )
+            try:
+                response = await self._held_call(
+                    lambda: client.chat.completions.create(timeout=deadline, **create_kwargs),
+                    deadline,
+                )
+            except Exception as exc:
+                # A server that does not take the switch is asked the
+                # ordinary way, and not offered the switch again.
+                if not quick or "BadRequest" not in type(exc).__name__:
+                    raise
+                self._quick_refused = True
+                create_kwargs.pop("extra_body", None)
+                response = await self._held_call(
+                    lambda: client.chat.completions.create(timeout=deadline, **create_kwargs),
+                    deadline,
+                )
         except Exception as exc:
             # Count only model-HEALTH failures (timeout / connection) toward the
             # breaker — a 4xx/validation error is a request problem, not a dead
             # server, and must not trip it. Name-based check avoids a hard
             # dependency on openai's exception classes.
             _n = type(exc).__name__
-            if isinstance(exc, asyncio.TimeoutError | TimeoutError) or any(
-                k in _n for k in ("Timeout", "APIConnection", "Connection")
-            ):
+            slow = isinstance(exc, asyncio.TimeoutError | TimeoutError) or "Timeout" in _n
+            if (slow and not ponder) or any(k in _n for k in ("APIConnection", "Connection")):
                 self._breaker_fails += 1
                 if self._breaker_fails >= self._breaker_threshold and not (
                     self._breaker_open_until and time.monotonic() < self._breaker_open_until
