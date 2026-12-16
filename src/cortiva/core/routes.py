@@ -150,6 +150,7 @@ def look_text(
     path: str,
     missing: tuple[str, ...] = (),
     acts: list[tuple[str, int, str]] | None = None,
+    stands: str = "",
 ) -> str:
     """The task that has one member look at what the business already has.
 
@@ -166,13 +167,23 @@ def look_text(
     bring strangers in while the site's own table of sessions, in a
     repository she held, recorded people arriving every day and leaving
     (Mini-2, 2026-11-23 to 26). ``missing`` names headings a page already
-    there lacks."""
-    again = (
-        f" A page is already there. Keep what still holds and add what it lacks: "
-        f"{', '.join(repr(h) for h in missing)}."
-        if missing
-        else ""
-    )
+    there lacks.
+
+    ``stands`` says whose page is there and from when, where it is due to
+    be looked at again. Nobody was asked to, and a page of 3 Dec that said
+    no member held a social account was out of use from 10 Dec (see
+    ``missions.have_note``)."""
+    lacks = f" and add what it lacks: {', '.join(repr(h) for h in missing)}" if missing else ""
+    if stands:
+        again = (
+            f" A page is already there, {stands}. Start from it: keep what still holds, "
+            "put right what has changed since, and say again under 'What we hold' what "
+            f"this team can and cannot use today{lacks}."
+        )
+    elif missing:
+        again = f" A page is already there. Keep what still holds{lacks}."
+    else:
+        again = ""
     return (
         f'{LOOK_MARK}: what does this business already have that bears on "{title}" '
         f"({intent.strip()})? Read; do not build, and change nothing. Open the business's "

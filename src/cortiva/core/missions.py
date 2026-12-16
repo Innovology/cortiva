@@ -1093,11 +1093,9 @@ def have_path(agents_dir: Path, member: str, mission_id: str) -> Path:
     return Path(agents_dir) / member / "have" / f"{mission_id}.md"
 
 
-def have_note(
-    agents_dir: Path, mission: dict[str, Any], *, now: datetime | None = None
-) -> tuple[str, str, str]:
-    """``(text, who wrote it, when)``: the newest page a member of the team
-    wrote on what the business already has; empty when none is fresh."""
+def _have_newest(agents_dir: Path, mission: dict[str, Any]) -> tuple[float, str, str] | None:
+    """(when written, who wrote it, its text) for the newest page a member
+    of the team wrote; None when there is none worth the name."""
     best: tuple[float, str, Path] | None = None
     for member in (str(t).lower() for t in _as_list(mission.get("team"))):
         path = have_path(agents_dir, member, str(mission["mission_id"]))
@@ -1108,19 +1106,47 @@ def have_note(
         if best is None or at > best[0]:
             best = (at, member, path)
     if best is None:
-        return "", "", ""
-    age = ((now or datetime.now(UTC)).timestamp() - best[0]) / 86400
-    if age > HAVE_FRESH_DAYS:
-        return "", "", ""
+        return None
     try:
         text = best[2].read_text(encoding="utf-8").strip()
     except OSError:
-        return "", "", ""
+        return None
     if len(text) < 200:
+        return None
+    return best[0], best[1], text
+
+
+def have_note(
+    agents_dir: Path, mission: dict[str, Any], *, now: datetime | None = None
+) -> tuple[str, str, str]:
+    """``(text, who wrote it, when)``: the newest page a member of the team
+    wrote on what the business already has; empty when there is none.
+
+    A page past its fresh days is still given: it is the last thing the team
+    wrote down of what it holds, and whoever reads it is told its date.
+    Counted as not there after a week, it took with it the one check that a
+    way round a block uses only what the team holds. In the week before, 5
+    of 63 such ways named a channel outside the business and 23 were put
+    aside as needing what nobody held. In the week after, 65 of 86 named
+    one, none was put aside, and the lead wrote the founder that she was
+    sending messages that day from an account the page says nobody on the
+    team has (Mini-2, 3 to 16 Dec 2026). ``have_due`` says when the page is
+    due to be looked at again."""
+    best = _have_newest(agents_dir, mission)
+    if best is None:
         return "", "", ""
     when = datetime.fromtimestamp(best[0], UTC).isoformat()
     # The whole page: whoever puts it before a member chooses what of it to show.
-    return text[:20000], best[1], _clock(when)
+    return best[2][:20000], best[1], _clock(when)
+
+
+def have_due(agents_dir: Path, mission: dict[str, Any], *, now: datetime | None = None) -> bool:
+    """Whether the team's page is due to be written or looked at again:
+    there is none, or the newest is older than its fresh days."""
+    best = _have_newest(agents_dir, mission)
+    if best is None:
+        return True
+    return ((now or datetime.now(UTC)).timestamp() - best[0]) / 86400 > HAVE_FRESH_DAYS
 
 
 def load_state(agents_dir: Path) -> dict[str, Any]:

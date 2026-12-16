@@ -489,3 +489,109 @@ def test_what_the_team_can_make_known_becomes_work() -> None:
     # The second answer the team's model gave on Mini-2 was an open endpoint
     # of every lead's name and address.
     assert "never who a person is" in prompt and "no person's name or details" in task
+
+
+def _mission_with_page(tmp_path: Path, days_old: float | None) -> tuple[dict, Path]:
+    """A mission for maren and andre, with andre's page written that many
+    days ago (no page when None)."""
+    import os
+    import time
+
+    from cortiva.core import missions as ms
+
+    _still_mission(tmp_path, moved_hours_ago=1)
+    mission = ms.load(tmp_path)[0]
+    page = ms.have_path(tmp_path, "andre", str(mission["mission_id"]))
+    if days_old is not None:
+        page.parent.mkdir(parents=True)
+        page.write_text(
+            "\n\n".join(f"## {h}\n" + f"{h} line. " * 12 for h in rt.HEADINGS)
+            + "\nLinkedIn: no credentials held by any member."
+        )
+        at = time.time() - days_old * 86400
+        os.utime(page, (at, at))
+    return mission, page
+
+
+def test_a_page_past_its_fresh_days_is_still_what_a_route_is_checked_against(tmp_path):
+    """The page of 3 Dec said nobody held a LinkedIn account. From 10 Dec it
+    counted as not there: 65 of 86 routes then named a channel outside the
+    business, none was checked, and one reached the founder as under way
+    (Mini-2, 2026)."""
+    from cortiva.core import missions as ms
+
+    mission, page = _mission_with_page(tmp_path, days_old=13)
+    text, who, when = ms.have_note(tmp_path, mission)
+    assert "no credentials held" in text and who == "andre" and when.endswith("UTC")
+    assert ms.have_due(tmp_path, mission)
+
+    fab, andre, asked = _fabric(tmp_path, WHAT, HOW, NOT_HELD)
+    maren = SimpleNamespace(id="maren", directory=tmp_path / "maren", task_queue=None)
+    fab.agents = {"andre": andre, "maren": maren}
+    said = asyncio.run(fab._with_another_route(andre, TASK, WALL))
+    # The route is chosen with the page in front of them, and walked through against it.
+    assert (
+        "no credentials held" in asked[1] and "uses only what it says your team holds" in asked[1]
+    )
+    assert asked[2].startswith("The place to start you named") and "no credentials held" in asked[2]
+    taken = [t.description for t in andre.task_queue.tasks if t.description.startswith(rt.MARK)]
+    assert len(taken) == 1 and "Publish the purchasing case study" in taken[0]
+    assert "Publish the purchasing case study" in said
+    # And one member is asked to look again, starting from the page that stands.
+    looks = [
+        t.description
+        for m in (andre, maren)
+        for t in (m.task_queue.tasks if m.task_queue else [])
+        if t.description.startswith(rt.LOOK_MARK)
+    ]
+    assert len(looks) == 1 and "A page is already there, andre's of" in looks[0]
+    assert str(page) in looks[0] and "put right what has changed since" in looks[0]
+
+
+def test_a_page_in_date_asks_nobody_to_look_again(tmp_path):
+    from cortiva.core import missions as ms
+
+    mission, _ = _mission_with_page(tmp_path, days_old=2)
+    assert not ms.have_due(tmp_path, mission)
+    fab, andre, asked = _fabric(tmp_path, WHAT, HOW, HELD)
+    fab.agents = {"andre": andre}
+    asyncio.run(fab._with_another_route(andre, TASK, WALL))
+    assert len(asked) == 3
+    assert not any(t.description.startswith(rt.LOOK_MARK) for t in andre.task_queue.tasks)
+
+
+def test_with_no_page_yet_the_help_is_asked_for_and_no_route_is_chosen(tmp_path):
+    from cortiva.core import missions as ms
+
+    mission, page = _mission_with_page(tmp_path, days_old=None)
+    assert ms.have_note(tmp_path, mission) == ("", "", "") and ms.have_due(tmp_path, mission)
+    fab, andre, asked = _fabric(tmp_path, WHAT, HOW, HELD)
+    fab.agents = {"andre": andre}
+    assert asyncio.run(fab._with_another_route(andre, TASK, WALL)) == WALL
+    assert asked == []
+    look = andre.task_queue.next_pending()
+    assert look.description.startswith(rt.LOOK_MARK) and str(page) in look.description
+    assert "A page is already there" not in look.description
+    # Once it is written the same wall is asked about: it was not counted as asked.
+    page.parent.mkdir(parents=True)
+    page.write_text("\n\n".join(f"## {h}\n" + f"{h} line. " * 12 for h in rt.HEADINGS))
+    look.status = "done"
+    said = asyncio.run(fab._with_another_route(andre, TASK, WALL))
+    assert len(asked) == 3 and "Meanwhile I am taking another route" in said
+
+
+def test_an_idea_kept_for_later_is_not_put_to_the_person_asked_for_help(tmp_path):
+    fab, agent, _ = _fabric(tmp_path, WHAT, HOW)
+    fab._kept_for_later = lambda a, idea: "LinkedIn" in idea
+    said = asyncio.run(fab._with_another_route(agent, TASK, WALL))
+    assert "Email Alex myself" in said and "Ring the five firms" in said
+    assert "LinkedIn" not in said
+    kept = [t.description for t in agent.task_queue.tasks if t.description.startswith(rt.BOLD_MARK)]
+    assert len(kept) == 1 and "Ring the five firms" in kept[0]
+
+
+def test_the_leads_steer_keeps_the_page_in_date() -> None:
+    import inspect
+
+    src = inspect.getsource(Fabric._steer_stages)
+    assert "self._team_page(mission, " in src

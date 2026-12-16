@@ -11646,6 +11646,12 @@ class Fabric:
             return
         team = self._mission_team(mission)
         issuer = self._mission_setter(mission)[0]
+        # With the way laid out, this is where the team's page of what it
+        # holds is kept in date: nothing else asks for it.
+        try:
+            self._team_page(mission, [aid for aid, _, _ in team if aid != lead.id] or None)
+        except Exception:
+            logger.debug("could not look to the team's page for %s", mid, exc_info=True)
         # What whoever set the mission said to stop is taken off the way
         # before the lead is asked where the work goes.
         try:
@@ -15297,17 +15303,13 @@ class Fabric:
                     continue
                 # Nobody chooses a route before someone has looked at what
                 # the business already has.
-                page = _ms.have_note(self.agents_dir, m)[0]
+                page = self._team_page(m, row["who"])[0]
                 if not page:
                     owed[key] = row
-                    self._ask_to_look(m, row["who"])
                     continue
                 # A page that lacks a heading is added to while the team
                 # goes on choosing; it does not hold them up.
-                lacking = _rt.missing_headings(page)
-                if lacking:
-                    self._ask_to_look(m, row["who"], lacking)
-                else:
+                if not _rt.missing_headings(page):
                     try:
                         await self._ask_to_see(m)
                     except Exception:
@@ -15389,8 +15391,44 @@ class Fabric:
             logger.debug("could not read the team's own station runs", exc_info=True)
             return []
 
+    def _team_page(
+        self, mission: dict[str, Any], who: list[str] | None = None
+    ) -> tuple[str, str, str]:
+        """``(text, who wrote it, when)`` for the team's page on what the
+        business has and what the team holds, with a member asked to write
+        it where there is none, to add what it lacks, and to look again
+        where it is past its fresh days.
+
+        Asking for the page was part of asking a team that stood still for
+        ideas. Once a lead laid out the way to the end that asking stopped,
+        and nothing else asked: the page was last written on 3 Dec and went
+        out of use on 10 Dec with nobody told (Mini-2, 2026)."""
+        from cortiva.core import missions as _ms
+        from cortiva.core import routes as _rt
+
+        note, by, when = _ms.have_note(self.agents_dir, mission)
+        missing = _rt.missing_headings(note) if note else ()
+        old = bool(note) and _ms.have_due(self.agents_dir, mission)
+        if not note or missing or old:
+            team = [str(t).lower() for t in mission.get("team") or []]
+            able = [w for w in (who or team) if w in self.agents]
+            # Whoever wrote the page that stands knows the ground best.
+            able.sort(key=lambda w: w != by)
+            if not note:
+                self._ask_to_look(mission, able)
+            elif old:
+                at = _ms.have_path(self.agents_dir, by, str(mission["mission_id"]))
+                self._ask_to_look(mission, able, missing, stands=f"{by}'s of {when}, at {at}")
+            else:
+                self._ask_to_look(mission, able, missing)
+        return note, by, when
+
     def _ask_to_look(
-        self, mission: dict[str, Any], who: list[str], missing: tuple[str, ...] = ()
+        self,
+        mission: dict[str, Any],
+        who: list[str],
+        missing: tuple[str, ...] = (),
+        stands: str = "",
     ) -> None:
         """Have one member write down what the business already has. Asked of
         the next member if the page is not there six hours on."""
@@ -15421,6 +15459,7 @@ class Fabric:
             str(_ms.have_path(self.agents_dir, member, mid)),
             missing,
             self._own_acts(mission),
+            stands,
         )
         if not any(
             (t.description or "") == text and t.status in ("pending", "in_progress") for t in queue
@@ -15504,10 +15543,22 @@ class Fabric:
             for t in (agent.task_queue.tasks if agent.task_queue else [])
         ):
             return obstacle
-        asked[key] = time.time()
         goal = standing = have = page = ""
         try:
             mine = _ms.for_agent(_ms.load(self.agents_dir), agent.id)
+            # Nobody chooses a route before someone has looked at what the
+            # business already has: the help asked for still goes, and the
+            # page is asked for. Without it nothing says what the team
+            # holds, and what was named in those days was sent to the
+            # founder as under way (see ``missions.have_note``).
+            pages = [(m, *self._team_page(m)) for m in mine]
+            if mine and not any(note for _, note, _, _ in pages):
+                logger.info(
+                    "Route: %s is not asked for another way yet: nobody has written down "
+                    "what the business has and what the team holds",
+                    agent.id,
+                )
+                return obstacle
             state = _ms.load_state(self.agents_dir)
             goal = "\n".join(
                 f"- {m['title']}: {str(m.get('intent') or '').strip()} {_ms._why_line(m)}"
@@ -15526,14 +15577,14 @@ class Fabric:
                             f"({str(seen.get('observed') or '')[:140]})"
                         )
             standing = "\n".join(read)
-            for m in mine:
-                note, by_whom, when = _ms.have_note(self.agents_dir, m)
+            for m, note, by_whom, when in pages:
                 if note:
                     have = _rt.have_block(note, by_whom, when, self._own_acts(m))
                     page = note
                     break
         except Exception:
             logger.debug("no mission readings for %s", agent.id, exc_info=True)
+        asked[key] = time.time()
 
         async def _ask(prompt: str) -> str:
             self._meter_model_call(agent, "route")
@@ -15597,22 +15648,27 @@ class Fabric:
         # ahead of whatever was next, the bolder ideas behind it.
         top = max((t.priority for t in queue), default=1)
         low = min((t.priority for t in queue), default=1)
+        # What is kept for later is not put to the person asked for help: a
+        # request for one access reached the founder with two such ideas set
+        # out as options to weigh (Mini-2, 16 Dec 2026).
+        told: list[str] = []
         for idea in bold:
             if self._kept_for_later(agent, idea):
                 logger.info("Route: %s's bolder idea is kept for later: %s", agent.id, idea[:160])
                 continue
+            told.append(idea)
             text = _rt.bold_text(idea, end)
             if text not in open_now:
                 queue.append(Task(id=uuid.uuid4().hex[:12], description=text, priority=low))
             logger.info("Route: %s has a bolder idea for '%s': %s", agent.id, end[:80], idea[:160])
         if not route:
             logger.info("Route: %s named nowhere to start past: %s", agent.id, obstacle[:120])
-            return f"{obstacle}\n\n{_rt.meanwhile('', end, bold)}"
+            return f"{obstacle}\n\n{_rt.meanwhile('', end, told)}"
         text = _rt.task_text(route, end, task_desc, still=still)
         if text not in open_now:
             queue.insert(0, Task(id=uuid.uuid4().hex[:12], description=text, priority=top))
         logger.info("Route: %s takes another way to '%s': %s", agent.id, end[:80], route[:160])
-        return f"{obstacle}\n\n{_rt.meanwhile(route, end, bold)}"
+        return f"{obstacle}\n\n{_rt.meanwhile(route, end, told)}"
 
     def _route_escalation(self, agent: Agent, task_desc: str, escalation: str) -> None:
         """Send a blocked agent's escalation to a human who can act on it.
